@@ -5,10 +5,13 @@
 use anyhow::{Context, bail};
 use clap::Parser;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use ji::cli::{Cli, Commands, ConfigCommands, ShellCommands};
-use ji::{commands, config, jujutsu, operations, shell, subprocess_log, text_utils, tui};
+use ji::cli::{ApprovalCommands, Cli, Commands, ConfigCommands, ShellCommands};
+use ji::{
+    approvals, commands, config, jujutsu, operations, shell, subprocess_log, text_utils, tui,
+    workspace_link,
+};
 
 fn main() -> anyhow::Result<()> {
     // Dynamic shell completion. Capture the shell name before `try_complete`
@@ -27,11 +30,14 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    if let Ok(root) = jujutsu::current_workspace_root() {
-        subprocess_log::init(&root);
-    }
+    // Phase one of subprocess logging. `JI_LOG=<path>` opens now; `JI_LOG=1`
+    // names a directory inside the current workspace, so it waits until
+    // `commands::anchor` has something to prove that directory against.
+    // Startup spawns no jj process just to locate a log file.
+    subprocess_log::configure();
 
-    let result = match cli.command {
+    // Every arm's `?` must reach the shared error handling below.
+    let result = (|| match cli.command {
         None => tui::run(),
 
         Some(Commands::Switch { target }) => tui::switch(&target),
@@ -75,50 +81,58 @@ fn main() -> anyhow::Result<()> {
                 bail!("target workspace is required for --method {method:?}");
             }
 
-            let repo_root = jujutsu::workspace_root()?;
-            let cfg = config::load_config(&repo_root)?;
+            // Anchor once, here, before anything reads the repository. Nothing
+            // below re-anchors.
+            let ctx = commands::anchor()?;
+            let repo_root = ctx.root().to_path_buf();
+            let cfg = config::load_config(&ctx)?;
             let repo_name = config::resolve_repo_name(&cfg, &repo_root);
             // First list only resolves names/paths (snapshot-stable).
-            let workspaces = jujutsu::list_workspaces(&repo_root)?;
+            let workspaces = jujutsu::list_workspaces(&ctx)?;
 
-            let (src_name, src_path, tgt_name, tgt_path) = resolve_src_tgt(
-                &repo_root,
-                &workspaces,
-                source.as_deref(),
-                target.as_deref(),
-            )?;
+            let (src_name, src_path, tgt_name, tgt_path) =
+                resolve_src_tgt(&ctx, &workspaces, source.as_deref(), target.as_deref())?;
 
             // Guard (mirrors the TUI's `ws.name == "default"` block): closing the default
             // workspace would gut the repo and remove the rescue target (repo_root).
             if src_name == "default" {
                 bail!("refusing to close the default workspace");
             }
-            // Capture the launch cwd and whether we're closing the current workspace
-            // before close()/removal: `close` runs `jj workspace forget`, after which the
-            // current workspace may be unresolvable, and the cwd may be deleted later.
+            // Capture the launch cwd before close/removal. Close decides whether
+            // it is closing the current workspace by identity before the forget.
+            //
+            // Both `cd` operands are retained here because `apply_close_cd` runs
+            // after the close has deleted directories; capturing them then would
+            // retain whatever is at those pathnames by that point. A capture
+            // failure aborts before anything is mutated.
             let shell_cwd = std::env::current_dir().context("get current directory")?;
-            let current_root = jujutsu::current_workspace_root()?;
-            let closing_cwd = src_path == current_root;
+            let cd_origin = workspace_link::RetainedDir::capture(&shell_cwd)
+                .context("retaining the directory ji was launched from")?;
+            // The safety destination comes from the anchor rather than a fresh
+            // capture: capturing re-reads the path, so a root replaced since
+            // anchoring would be frozen into the guard. No I/O, so it cannot fail.
+            let cd_safety = ctx.retained_root();
 
             // Entry snapshot (conditional) of the workspaces this method
             // consumes, before gathering param state: `revisions` and
             // `target_change_id` below must reflect post-snapshot reality.
-            let mut required: Vec<(&str, &Path)> = vec![(&src_name, &src_path)];
+            let mut required: Vec<(&str, jujutsu::WorkspaceRoot<'_>)> =
+                vec![(&src_name, jujutsu::WorkspaceRoot::Resolved(&src_path))];
             if needs_target {
-                required.push((&tgt_name, &tgt_path));
+                required.push((&tgt_name, jujutsu::WorkspaceRoot::Resolved(&tgt_path)));
             }
-            commands::snapshot_workspaces(&required)?;
+            commands::snapshot_workspaces(&ctx, &required)?;
 
             // Re-list post-snapshot: the snapshot may have folded pending
             // edits into a workspace's @ (emptiness, revision data).
-            let workspaces = jujutsu::list_workspaces(&repo_root)?;
+            let workspaces = jujutsu::list_workspaces(&ctx)?;
 
             // Gather revisions for the source workspace (needed for abandon).
             let src_ws = workspaces.iter().find(|w| w.name == src_name);
             let revisions = src_ws.map(|w| w.revisions.clone()).unwrap_or_default();
 
             let params = commands::close::CloseParams {
-                repo_root: &repo_root,
+                ctx: &ctx,
                 source_name: &src_name,
                 source_path: &src_path,
                 target_name: &tgt_name,
@@ -148,25 +162,39 @@ fn main() -> anyhow::Result<()> {
                 );
             }
             if !result.warnings.is_empty() {
-                eprintln!("(ji)::warning: {}", result.warnings.join("; "));
+                eprintln!("{}", commands::types::format_warnings(&result.warnings));
             }
             if !result.stale_warnings.is_empty() {
                 eprintln!("(ji)::stale: {}", result.stale_warnings.join(", "));
             }
-            if let Some(remove_path) = result.pending_remove_path {
-                eprintln!("(ji)::removing {}", remove_path.display());
-                if let Err(e) = std::fs::remove_dir_all(&remove_path) {
-                    eprintln!("(ji)::removing failed: {e}");
+            let mut remove_failed = false;
+            if let Some(pending) = result.pending_remove_path {
+                let shown = pending.operational_path().display();
+                eprintln!("(ji)::removing {shown}");
+                // Re-proved immediately before the recursive delete: close
+                // retained this directory before its own mutations, and the
+                // pathname on its own cannot say whether it still leads there.
+                match workspace_link::remove_retained_dir(&pending) {
+                    workspace_link::GuardedRemoval::Removed => {}
+                    workspace_link::GuardedRemoval::NothingToRemove => {
+                        eprintln!("(ji)::removing skipped: {shown} was already gone");
+                    }
+                    workspace_link::GuardedRemoval::Refused(why) => {
+                        eprintln!("(ji)::removing refused: {shown} — {why}");
+                        remove_failed = true;
+                    }
                 }
             }
 
-            // If we closed the current workspace, cd to the repo root — rescue (loud +
+            // If we closed the current workspace, cd to the repo root: rescue (loud +
             // non-zero) if the launch cwd no longer exists, benign hint otherwise.
-            if closing_cwd {
-                shell::apply_close_cd(&shell_cwd, &repo_root)?;
+            // This runs before any exit below: leaving the shell in a deleted
+            // directory would be a worse outcome than the failure being reported.
+            if result.closes_current {
+                shell::apply_close_cd(&cd_origin, &cd_safety)?;
             }
 
-            if had_post_errors {
+            if had_post_errors || remove_failed {
                 std::process::exit(1);
             }
 
@@ -178,25 +206,36 @@ fn main() -> anyhow::Result<()> {
             source,
             method,
         }) => {
-            let repo_root = jujutsu::workspace_root()?;
-            let cfg = config::load_config(&repo_root)?;
+            // Anchor once, here, before anything reads the repository. Nothing
+            // below re-anchors.
+            let ctx = commands::anchor()?;
+            let repo_root = ctx.root().to_path_buf();
+            let cfg = config::load_config(&ctx)?;
             let repo_name = config::resolve_repo_name(&cfg, &repo_root);
             // First list only resolves names/paths (snapshot-stable).
-            let workspaces = jujutsu::list_workspaces(&repo_root)?;
+            let workspaces = jujutsu::list_workspaces(&ctx)?;
 
-            let (src_name, src_path, tgt_name, tgt_path) = resolve_src_tgt(
-                &repo_root,
-                &workspaces,
-                source.as_deref(),
-                target.as_deref(),
-            )?;
+            let (src_name, src_path, tgt_name, tgt_path) =
+                resolve_src_tgt(&ctx, &workspaces, source.as_deref(), target.as_deref())?;
 
             // Entry snapshot (conditional): every transfer method consumes
             // both workspaces. Runs before param state is gathered.
-            commands::snapshot_workspaces(&[(&src_name, &src_path), (&tgt_name, &tgt_path)])?;
+            commands::snapshot_workspaces(
+                &ctx,
+                &[
+                    (
+                        src_name.as_str(),
+                        jujutsu::WorkspaceRoot::Resolved(&src_path),
+                    ),
+                    (
+                        tgt_name.as_str(),
+                        jujutsu::WorkspaceRoot::Resolved(&tgt_path),
+                    ),
+                ],
+            )?;
 
             let params = commands::transfer::TransferParams {
-                repo_root: &repo_root,
+                ctx: &ctx,
                 source_name: &src_name,
                 source_path: &src_path,
                 target_name: &tgt_name,
@@ -210,60 +249,98 @@ fn main() -> anyhow::Result<()> {
 
             let result = commands::transfer::transfer(&params)?;
 
-            if !result.post_errors.is_empty() {
-                for error in &result.post_errors {
-                    eprintln!("(ji)::error: {}", error.display_block());
-                }
+            let had_post_errors = !result.post_errors.is_empty();
+            for error in &result.post_errors {
+                eprintln!("(ji)::error: {}", error.display_block());
             }
             if !result.warnings.is_empty() {
-                eprintln!("(ji)::warning: {}", result.warnings.join("; "));
+                eprintln!("{}", commands::types::format_warnings(&result.warnings));
             }
             if !result.stale_warnings.is_empty() {
                 eprintln!("(ji)::stale: {}", result.stale_warnings.join(", "));
+            }
+
+            if had_post_errors {
+                std::process::exit(1);
             }
 
             Ok(())
         }
 
         Some(Commands::Sync { target, source }) => {
-            let repo_root = jujutsu::workspace_root()?;
-            let cfg = config::load_config(&repo_root)?;
+            // Anchor once, here, before anything reads the repository.
+            let ctx = commands::anchor()?;
+            let repo_root = ctx.root().to_path_buf();
+            let cfg = config::load_config(&ctx)?;
             let repo_name = config::resolve_repo_name(&cfg, &repo_root);
-            let workspaces = jujutsu::list_workspaces(&repo_root)?;
+            let workspaces = jujutsu::list_workspaces(&ctx)?;
 
-            let (src_name, src_path, tgt_name, tgt_path) = resolve_src_tgt(
-                &repo_root,
-                &workspaces,
-                source.as_deref(),
-                target.as_deref(),
-            )?;
+            let (src_name, src_path, tgt_name, tgt_path) =
+                resolve_src_tgt(&ctx, &workspaces, source.as_deref(), target.as_deref())?;
 
             // Entry snapshot (conditional): sync consumes both workspaces.
             // Must precede the mode detection inside `sync` so pending
             // on-disk edits are visible to it.
-            commands::snapshot_workspaces(&[(&src_name, &src_path), (&tgt_name, &tgt_path)])?;
-
-            let outcome = commands::sync::sync(
-                &repo_root,
-                &src_name,
-                &src_path,
-                &tgt_name,
-                &tgt_path,
-                &cfg.workspace_path,
-                &repo_name,
-                cfg.ji_author.as_deref(),
-                cfg.preserve_finder_xattrs,
+            commands::snapshot_workspaces(
+                &ctx,
+                &[
+                    (
+                        src_name.as_str(),
+                        jujutsu::WorkspaceRoot::Resolved(&src_path),
+                    ),
+                    (
+                        tgt_name.as_str(),
+                        jujutsu::WorkspaceRoot::Resolved(&tgt_path),
+                    ),
+                ],
             )?;
 
-            match outcome {
-                operations::SyncOutcome::AlreadyInSync => {
+            let outcome = commands::sync::sync(&commands::sync::SyncParams {
+                ctx: &ctx,
+                source_name: &src_name,
+                source_path: &src_path,
+                target_name: &tgt_name,
+                target_path: &tgt_path,
+                workspace_path_template: &cfg.workspace_path,
+                repo_name: &repo_name,
+                author: cfg.ji_author.as_deref(),
+                preserve_finder_xattrs: cfg.preserve_finder_xattrs,
+            })?;
+
+            let sync_failed = match outcome {
+                operations::SyncOutcome::AlreadyInSync {
+                    warnings,
+                    post_errors,
+                } => {
                     eprintln!("(ji)::sync already in sync");
-                }
-                operations::SyncOutcome::Done { warnings } => {
                     for w in &warnings {
                         eprintln!("(ji)::sync warning: {w}");
                     }
+                    // Reachable here too: the protection phase and the
+                    // Finder-metadata restore ran even though the sync mutated
+                    // nothing.
+                    for e in &post_errors {
+                        eprintln!("(ji)::error: {}", e.display_block());
+                    }
+                    !post_errors.is_empty()
                 }
+                operations::SyncOutcome::Done {
+                    warnings,
+                    post_errors,
+                    merge_id: _,
+                } => {
+                    for w in &warnings {
+                        eprintln!("(ji)::sync warning: {w}");
+                    }
+                    for e in &post_errors {
+                        eprintln!("(ji)::error: {}", e.display_block());
+                    }
+                    !post_errors.is_empty()
+                }
+            };
+
+            if sync_failed {
+                std::process::exit(1);
             }
 
             Ok(())
@@ -271,10 +348,6 @@ fn main() -> anyhow::Result<()> {
 
         Some(Commands::Ls) => cmd_ls(),
         Some(Commands::Init) => cmd_init(),
-        Some(Commands::Hook) => {
-            eprintln!("(ji)::hook not yet implemented");
-            Ok(())
-        }
         Some(Commands::Config { command }) => match command {
             // `ji config init` is an alias of `ji init`; route through the
             // same handler so behavior can't diverge.
@@ -330,18 +403,40 @@ fn main() -> anyhow::Result<()> {
                 let env = shell::ShellEnv::from_process_env()?;
                 shell::status(&env, sh.as_deref())
             }
+            ConfigCommands::Approvals {
+                command: ApprovalCommands::List,
+            } => cmd_approvals_list(),
+            ConfigCommands::Approvals {
+                command: ApprovalCommands::Add { configured: _, yes },
+            } => cmd_approvals_add(yes),
+            ConfigCommands::Approvals {
+                command: ApprovalCommands::Remove { identity },
+            } => cmd_approvals_remove(&identity),
         },
-    };
+    })();
 
     if let Err(ref e) = result {
-        if jujutsu::is_stale_error(e) {
+        // A failed creation carries a `CreateFailureReport`, whose `Display`
+        // leads with the trigger's own context chain. When the trigger is a
+        // stale working copy that chain contains jj's stale wording, so the
+        // substring test below would match and replace the whole report with
+        // one generic line, losing the only account of what the unwind put
+        // back and what it left behind. A report-carrying error therefore skips
+        // the substring test.
+        let carries_unwind_report = e
+            .downcast_ref::<commands::create_unwind::CreateFailureReport>()
+            .is_some();
+        let carries_stale_refusal = e
+            .downcast_ref::<commands::StaleInvolvedWorkspace>()
+            .is_some();
+        if !carries_unwind_report && !carries_stale_refusal && jujutsu::is_stale_error(e) {
             eprintln!(
                 "(ji)::stale working copy is stale — another tool modified the repo.\n\
                  Fix with: jj workspace update-stale"
             );
             std::process::exit(1);
         }
-        if shell::is_cd_not_applied(e) {
+        if shell::is_cd_not_applied(e) || tui::is_already_reported(e) {
             // The reason-aware note / rescue escape was already printed; exit non-zero
             // quietly (no anyhow `Error:` dump).
             std::process::exit(1);
@@ -354,8 +449,13 @@ fn main() -> anyhow::Result<()> {
 ///
 /// - Without `--source`: source = current workspace (cwd), target = positional.
 /// - With `--source`: both looked up by name from workspace list.
+///
+/// The current workspace comes from the anchored context, not from a fresh
+/// `jj workspace root`: callers want what it was when this operation anchored,
+/// not what it is now. Asking again would also bypass both identity guards,
+/// since the bootstrap builder is reserved for initial discovery.
 fn resolve_src_tgt(
-    repo_root: &Path,
+    ctx: &workspace_link::RepoContext,
     workspaces: &[jujutsu::Workspace],
     source: Option<&str>,
     target: Option<&str>,
@@ -371,22 +471,45 @@ fn resolve_src_tgt(
     let (src_name, src_path) = if let Some(src) = source {
         find_ws(src)?
     } else {
-        // Source is the current workspace.
-        let current_root = jujutsu::current_workspace_root()?;
-        let src_ws = workspaces
-            .iter()
-            .find(|w| w.path == current_root)
-            .context("current directory is not a jj workspace")?;
+        let index = match ctx.match_current_root(workspaces.iter().map(|ws| ws.path.as_path())) {
+            workspace_link::CurrentMatch::One(index) => index,
+            workspace_link::CurrentMatch::NoMatch { unresolvable } if unresolvable.is_empty() => {
+                bail!("current directory is not a jj workspace");
+            }
+            workspace_link::CurrentMatch::NoMatch { unresolvable } => {
+                let roots = unresolvable
+                    .iter()
+                    .map(|root| {
+                        format!(
+                            "{}: {}",
+                            approvals::render_path(&root.root),
+                            approvals::render_line(&root.error)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                bail!("cannot identify the current workspace: {roots}");
+            }
+            workspace_link::CurrentMatch::Ambiguous(indices) => {
+                let names = indices
+                    .iter()
+                    .map(|&i| approvals::render_line(&workspaces[i].name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("current workspace matches multiple registered workspaces: {names}");
+            }
+        };
+        let src_ws = &workspaces[index];
         (src_ws.name.clone(), src_ws.path.clone())
     };
 
     let (tgt_name, tgt_path) = if let Some(tgt) = target {
         find_ws(tgt)?
     } else {
-        // No target specified — use the repo root's default workspace.
+        // No target specified: use the repo root's default workspace.
         let default_ws = workspaces
             .iter()
-            .find(|w| w.path == *repo_root)
+            .find(|w| w.path == *ctx.root())
             .context("no target workspace specified and no default workspace found")?;
         (default_ws.name.clone(), default_ws.path.clone())
     };
@@ -394,20 +517,138 @@ fn resolve_src_tgt(
     Ok((src_name, src_path, tgt_name, tgt_path))
 }
 
+// ---------------------------------------------------------------------------
+// Hook approvals
+// ---------------------------------------------------------------------------
+
+/// `ji config approvals list`: the audit surface.
+///
+/// A global-store operation: it needs no repository and no configuration, which
+/// is why it prints identities rather than resolving one. Templates are
+/// rendered with control characters defused, since they come from files ji did
+/// not write.
+fn cmd_approvals_list() -> anyhow::Result<()> {
+    let path = approvals::store_path()?;
+    let approvals = approvals::load(&path)?;
+    let mut any = false;
+    for (identity, templates) in approvals.entries() {
+        any = true;
+        println!("{}", approvals::render_line(identity));
+        for template in templates {
+            let mut lines = approvals::render_template(template).into_iter();
+            println!("  - {}", lines.next().unwrap_or_default());
+            for line in lines {
+                println!("    {line}");
+            }
+        }
+    }
+    if !any {
+        println!("no hook commands are approved (store: {})", path.display());
+    }
+    Ok(())
+}
+
+/// `ji config approvals add --configured [--yes]`.
+///
+/// Re-reads this repository's configured batch and shows it. There is no
+/// free-form template argument, because hook templates are multiline and
+/// shell-sensitive, and a template retyped at a shell prompt is not the one
+/// that would run.
+fn cmd_approvals_add(yes: bool) -> anyhow::Result<()> {
+    // Anchored, like every other repository-touching entry point, so a
+    // repoint that anchoring can observe is refused. This does not make the
+    // working directory trustworthy afterwards: `RepoContext::discover` names
+    // two residual windows it cannot close.
+    let ctx = commands::anchor()?;
+    let config = config::load_config(&ctx)?;
+    let configured = approvals::configured_hooks(&config);
+    if configured.is_empty() {
+        println!("this repository configures no hooks, so there is nothing to approve");
+        return Ok(());
+    }
+
+    let identity = approvals::repo_identity(&ctx)?;
+    let path = approvals::store_path()?;
+    let stored = approvals::load(&path)?;
+    let approvals::Gate::NeedsApproval { unapproved, .. } =
+        approvals::gate(&config, &identity, &stored)
+    else {
+        println!(
+            "every configured hook command is already approved for {}",
+            approvals::render_line(&identity)
+        );
+        return Ok(());
+    };
+
+    if !yes {
+        anyhow::ensure!(
+            approvals::can_prompt(),
+            "no terminal to prompt on; re-run with --yes to approve this repository's \
+             configured hook commands without prompting"
+        );
+        anyhow::ensure!(
+            approvals::prompt_for_approval(&identity, &unapproved)?,
+            "not approved; nothing was stored"
+        );
+    }
+
+    let templates: Vec<String> = unapproved.into_iter().map(|c| c.template).collect();
+    if let Some(warning) = approvals::persist(&identity, &templates, &path) {
+        eprintln!("(ji)::warning: {warning}");
+        return Ok(());
+    }
+    println!(
+        "approved {} hook command(s) for {}",
+        templates.len(),
+        approvals::render_line(&identity)
+    );
+    Ok(())
+}
+
+/// `ji config approvals remove <IDENTITY>`: withdraw one repository's approvals.
+///
+/// Per repository, not per template: batch approval is the unit the user
+/// reasons about, and it is the unit that was granted.
+fn cmd_approvals_remove(identity: &str) -> anyhow::Result<()> {
+    let path = approvals::store_path()?;
+    let mut removed = false;
+    approvals::update(&path, |a| removed = a.remove(identity))?;
+    if removed {
+        println!(
+            "removed the approvals for {}",
+            approvals::render_line(identity)
+        );
+    } else {
+        println!(
+            "no approvals were stored for {}",
+            approvals::render_line(identity)
+        );
+    }
+    Ok(())
+}
+
 fn cmd_init() -> anyhow::Result<()> {
     // Write to the default workspace root, where config is loaded from, so
     // the template lands where `ji` will read it regardless of which
     // workspace the command is invoked from.
-    let ws_root = jujutsu::workspace_root()?;
-    config::create_config(&ws_root)
+    //
+    // Anchored rather than bootstrapped: `ctx.root()` is cross-checked against
+    // the workspace this was invoked from rather than taken on trust from
+    // `jj workspace root`, so a repoint that anchoring can observe is refused.
+    let ctx = commands::anchor()?;
+    config::create_config(&ctx)
 }
 
 fn cmd_ls() -> anyhow::Result<()> {
-    let repo_root = jujutsu::workspace_root()?;
-    let current_root = jujutsu::current_workspace_root()?;
-    let mut workspaces = jujutsu::list_workspaces(&repo_root)?;
-    for ws in &mut workspaces {
-        ws.is_current = ws.path == current_root;
+    // `ls` reads the repository, so it anchors like every other repo-root
+    // caller: it refuses in a working directory whose workspace no longer
+    // belongs to the repository it names, rather than describing whichever
+    // repository the path happens to reach.
+    let ctx = commands::anchor()?;
+    let mut workspaces = jujutsu::list_workspaces(&ctx)?;
+    let current = ctx.match_current_root(workspaces.iter().map(|ws| ws.path.as_path()));
+    for (index, ws) in workspaces.iter_mut().enumerate() {
+        ws.is_current = current == workspace_link::CurrentMatch::One(index);
     }
 
     for ws in &workspaces {
@@ -427,7 +668,8 @@ fn cmd_ls() -> anyhow::Result<()> {
         }
         let bookmarks = bm_parts.join(", ");
 
-        let desc = text_utils::truncate_end(&ws.description, 60);
+        let desc = text_utils::workspace_description_column(&ws.description);
+        let desc = text_utils::truncate_end(&desc, 60);
 
         println!(
             "{gutter} {:<20} {:<10} {:<20} {}",

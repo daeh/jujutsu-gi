@@ -16,8 +16,8 @@ pub(crate) enum StatusLevel {
 
 impl StatusLevel {
     /// Message/marker color. All ANSI-16 named colors, so the palette follows
-    /// the terminal theme (no hardcoded RGB). `Error` reuses the app's red — also
-    /// the stale-workspace color; it renders orange-ish in most themes.
+    /// the terminal theme (no hardcoded RGB). `Error` reuses the app's red (also
+    /// the stale-workspace color); it renders orange-ish in most themes.
     pub(crate) fn color(self) -> Color {
         match self {
             Self::Error => Color::Red,
@@ -44,8 +44,43 @@ impl StatusLevel {
 /// A transient status message paired with its severity. Private to the module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatusMessage {
+    /// The whole message: what `p` copies.
     text: String,
+    /// What is drawn instead of `text`, when the message is shortened.
+    shown: Option<String>,
     level: StatusLevel,
+    /// Publication order, so a caller can ask what was published after a
+    /// [`StatusStack::mark`].
+    seq: u64,
+}
+
+impl StatusMessage {
+    fn drawn(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.text)
+    }
+}
+
+/// How many lines after its first a shortened message draws.
+const SHORTENED_DETAIL_LINES: usize = 3;
+
+/// `text` as [`StatusStack::append_shortened`] draws it, or `None` when it is
+/// drawn whole.
+///
+/// A message of up to five lines is drawn whole: hiding one line behind a line
+/// that counts it would save nothing. A longer one is drawn as its first four
+/// lines and a count of the rest, worded like the config-warning modal's
+/// overflow line.
+fn shortened(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let kept = 1 + SHORTENED_DETAIL_LINES;
+    if lines.len() <= kept + 1 {
+        return None;
+    }
+    let hidden = lines.len() - kept;
+    Some(format!(
+        "{}\n  ...and {hidden} more (p copies all)",
+        lines[..kept].join("\n")
+    ))
 }
 
 /// The transient status area: a stack of messages that persist until the user
@@ -54,19 +89,55 @@ struct StatusMessage {
 #[derive(Default)]
 pub(crate) struct StatusStack {
     messages: Vec<StatusMessage>,
+    next_seq: u64,
 }
 
 impl StatusStack {
     /// Replace the stack with a single message.
     pub(crate) fn set(&mut self, text: String, level: StatusLevel) {
         self.messages.clear();
-        self.messages.push(StatusMessage { text, level });
+        self.append(text, level);
     }
 
-    /// Append a message, preserving existing ones — e.g. several errors from one
+    /// Append a message, preserving existing ones, e.g. several errors from one
     /// batched op stack until the user clears them.
     pub(crate) fn append(&mut self, text: String, level: StatusLevel) {
-        self.messages.push(StatusMessage { text, level });
+        self.push(text, None, level);
+    }
+
+    /// [`Self::append`] for a message that may list many lines, such as a
+    /// grouped warning's paths: a long one is drawn as its first lines and a
+    /// count of the rest, while [`Self::plain_text`] still holds all of it.
+    pub(crate) fn append_shortened(&mut self, text: String, level: StatusLevel) {
+        let shown = shortened(&text);
+        self.push(text, shown, level);
+    }
+
+    fn push(&mut self, text: String, shown: Option<String>, level: StatusLevel) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.messages.push(StatusMessage {
+            text,
+            shown,
+            level,
+            seq,
+        });
+    }
+
+    /// A point in the publication order: [`Self::errors_since`] it names
+    /// only what is published after this call.
+    pub(crate) fn mark(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The error-level messages still on the stack that were published
+    /// after `mark`, oldest first.
+    pub(crate) fn errors_since(&self, mark: u64) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|m| m.level == StatusLevel::Error && m.seq >= mark)
+            .map(|m| m.text.clone())
+            .collect()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -77,10 +148,11 @@ impl StatusStack {
         self.messages.is_empty()
     }
 
+    /// The rows [`Self::lines`] draws: what the status area must reserve.
     pub(crate) fn len(&self) -> usize {
         self.messages
             .iter()
-            .map(|message| message.text.split('\n').count())
+            .map(|message| message.drawn().split('\n').count())
             .sum()
     }
 
@@ -93,14 +165,16 @@ impl StatusStack {
             .max_by_key(|l| l.severity())
     }
 
-    /// Styled lines — one per message, each in its own level color.
-    pub(crate) fn lines(&self) -> Vec<Line<'_>> {
+    /// Styled rows, each in its own message's level color: one per drawn line,
+    /// cut to `width` display columns with a trailing `…` when it is wider.
+    /// The full text stays available through [`Self::plain_text`].
+    pub(crate) fn lines(&self, width: u16) -> Vec<Line<'static>> {
         self.messages
             .iter()
             .flat_map(|message| {
-                message.text.split('\n').map(move |text| {
+                message.drawn().split('\n').map(move |text| {
                     Line::from(Span::styled(
-                        text,
+                        crate::text_utils::truncate_end(text, usize::from(width)),
                         Style::default().fg(message.level.color()),
                     ))
                 })
@@ -108,7 +182,8 @@ impl StatusStack {
             .collect()
     }
 
-    /// Newline-joined message text (for the clipboard copy).
+    /// Newline-joined message text (for the clipboard copy), whole even where
+    /// a message is drawn shortened or cut.
     pub(crate) fn plain_text(&self) -> String {
         self.messages
             .iter()
@@ -197,7 +272,7 @@ mod tests {
         let mut s = StatusStack::default();
         s.set("ok".into(), StatusLevel::Success);
         s.append("err".into(), StatusLevel::Error);
-        let lines = s.lines();
+        let lines = s.lines(u16::MAX);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::LightGreen));
         assert_eq!(lines[1].spans[0].style.fg, Some(Color::Red));
@@ -216,11 +291,79 @@ mod tests {
         let mut s = StatusStack::default();
         s.set("one\ntwo\nthree".into(), StatusLevel::Error);
         assert_eq!(s.len(), 3);
-        let lines = s.lines();
+        let lines = s.lines(u16::MAX);
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].spans[0].content, "one");
         assert_eq!(lines[1].spans[0].content, "two");
         assert_eq!(lines[2].spans[0].content, "three");
         assert_eq!(s.plain_text(), "one\ntwo\nthree");
+    }
+
+    fn drawn(s: &StatusStack, width: u16) -> Vec<String> {
+        s.lines(width)
+            .iter()
+            .map(|line| line.spans[0].content.to_string())
+            .collect()
+    }
+
+    /// A header and its lines, one per path: what a grouped warning looks like.
+    fn listing(paths: usize) -> String {
+        std::iter::once("header:".to_string())
+            .chain((1..=paths).map(|n| format!("  path{n}")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_long_shortened_message_draws_its_first_lines_and_copies_whole() {
+        let mut s = StatusStack::default();
+        let text = listing(27);
+        s.append_shortened(text.clone(), StatusLevel::Warning);
+        assert_eq!(
+            drawn(&s, u16::MAX),
+            [
+                "header:",
+                "  path1",
+                "  path2",
+                "  path3",
+                "  ...and 24 more (p copies all)"
+            ]
+        );
+        assert_eq!(s.len(), 5, "the status area reserves the drawn rows only");
+        assert_eq!(s.plain_text(), text, "and `p` copies every line");
+    }
+
+    #[test]
+    fn a_shortened_message_of_five_lines_draws_whole() {
+        let mut s = StatusStack::default();
+        s.append_shortened(listing(4), StatusLevel::Warning);
+        assert_eq!(drawn(&s, u16::MAX).len(), 5);
+        assert_eq!(s.plain_text(), listing(4));
+
+        let mut s = StatusStack::default();
+        s.append_shortened(listing(5), StatusLevel::Warning);
+        let rows = drawn(&s, u16::MAX);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4], "  ...and 2 more (p copies all)");
+    }
+
+    /// Plain `append` never shortens: an error block is drawn in full.
+    #[test]
+    fn an_appended_message_is_never_shortened() {
+        let mut s = StatusStack::default();
+        s.append(listing(27), StatusLevel::Error);
+        assert_eq!(s.len(), 28);
+    }
+
+    /// A row wider than the status area says so with `…`, counting display
+    /// columns rather than characters, and the copy keeps the whole text.
+    #[test]
+    fn a_row_wider_than_the_area_ends_in_an_ellipsis() {
+        let mut s = StatusStack::default();
+        s.append("abcdefgh".into(), StatusLevel::Warning);
+        s.append("ab漢字cd".into(), StatusLevel::Warning);
+        s.append("fits".into(), StatusLevel::Warning);
+        assert_eq!(drawn(&s, 5), ["abcd…", "ab漢…", "fits"]);
+        assert_eq!(s.plain_text(), "abcdefgh\nab漢字cd\nfits");
     }
 }

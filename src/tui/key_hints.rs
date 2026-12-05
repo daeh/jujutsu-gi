@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
-/// One atomic unit on a help bar — never split across rows by `wrap_hints`.
+/// One atomic unit on a help bar; never split across rows by `wrap_hints`.
 ///
 /// Each hint tracks two widths: the visible content (always counted) and the
 /// trailing inter-chunk separator (counted only when followed by another chunk
@@ -16,7 +16,7 @@ pub(crate) struct Hint {
 
 /// Split a string at the boundary between visible content and trailing
 /// inter-chunk separator. "Trailing whitespace" here means ASCII space
-/// (U+0020) only — tabs, NBSP, and other whitespace stay as content. This
+/// (U+0020) only; tabs, NBSP, and other whitespace stay as content. This
 /// matches the convention used at every call site, where separators are
 /// always literal `"  "`.
 fn split_trailing_spaces(s: &'static str) -> (&'static str, &'static str) {
@@ -65,15 +65,28 @@ pub(crate) fn key_pair_two(
     }
 }
 
-/// Arbitrary styled marker (e.g. a `STATUS ` chip); the caller supplies the
-/// style. Trailing spaces in
-/// `text` are treated as the separator, matching the `key_pair` convention.
-pub(crate) fn marker(text: &'static str, style: Style) -> Hint {
-    let (body, sep) = split_trailing_spaces(text);
+/// A titled group of key/label pairs drawn as one block on `bg`, in black:
+/// `" TITLE  k label  k label "`, keys bold. One wrap unit, so it never splits
+/// across rows; the conventional two-space separator after it is outside the
+/// color.
+pub(crate) fn chip(title: &'static str, pairs: &[(&'static str, &'static str)], bg: Color) -> Hint {
+    let text = Style::default().bg(bg).fg(Color::Black);
+    let mut spans = vec![Span::styled(format!(" {title}"), text)];
+    for (key, label) in pairs {
+        spans.push(Span::styled("  ", text));
+        spans.push(Span::styled(*key, text.bold()));
+        spans.push(Span::styled(format!(" {label}"), text));
+    }
+    spans.push(Span::styled(" ", text));
+    let content_w = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum::<usize>() as u16;
+    spans.push(Span::raw("  "));
     Hint {
-        spans: vec![Span::styled(text, style)],
-        content_w: UnicodeWidthStr::width(body) as u16,
-        sep_w: UnicodeWidthStr::width(sep) as u16,
+        spans,
+        content_w,
+        sep_w: 2,
     }
 }
 
@@ -81,8 +94,8 @@ pub(crate) fn marker(text: &'static str, style: Style) -> Hint {
 /// is atomic. The trailing separator of the right-most chunk on a row is not
 /// counted against `width`. Returns one `Line` per row.
 ///
-/// At widths smaller than the widest hint's content_w, that hint will overflow
-/// and be visually clipped by ratatui — the only failure mode. At realistic
+/// At widths smaller than the widest hint's `content_w`, that hint will overflow
+/// and be visually clipped by ratatui. That is the only failure mode. At realistic
 /// terminal widths (≥ 50 cols) this does not occur with the current hint sets.
 pub(crate) fn wrap_hints(hints: Vec<Hint>, width: u16) -> Vec<Line<'static>> {
     if hints.is_empty() || width == 0 {
@@ -126,13 +139,13 @@ mod tests {
 
     #[test]
     fn empty_hints_yield_no_lines() {
-        assert!(wrap_hints(vec![], 80).is_empty());
+        assert_eq!(wrap_hints(vec![], 80), Vec::<Line<'_>>::new());
     }
 
     #[test]
     fn zero_width_yields_no_lines() {
         let hints = vec![key_pair("?", " help  ")];
-        assert!(wrap_hints(hints, 0).is_empty());
+        assert_eq!(wrap_hints(hints, 0), Vec::<Line<'_>>::new());
     }
 
     #[test]
@@ -196,19 +209,54 @@ mod tests {
         assert_eq!(lines.len(), 2);
     }
 
+    fn status_chip(bg: Color) -> Hint {
+        chip("STATUS:", &[("p", "copy"), ("P", "clear")], bg)
+    }
+
     #[test]
-    fn marker_packs_with_pairs() {
-        let hints = vec![
-            key_pair("?", " help  "),
-            marker("STATUS ", Style::default().fg(Color::Red).bold()),
-            key_pair("p", " copy  "),
-        ];
+    fn status_chip_packs_with_pairs() {
+        let hints = vec![key_pair("?", " help  "), status_chip(Color::Red)];
         let lines = wrap_hints(hints, 80);
         assert_eq!(lines.len(), 1);
-        let text = span_text(&lines[0]);
-        // Marker has 1 trailing space (its own sep_w), so STATUS is followed
-        // by exactly one space before "p".
-        assert_eq!(text, "? help  STATUS p copy  ");
+        assert_eq!(span_text(&lines[0]), "? help   STATUS:  p copy  P clear   ");
+    }
+
+    #[test]
+    fn chip_is_one_wrap_unit_with_an_outside_separator() {
+        let hint = status_chip(Color::Yellow);
+        // " STATUS:  p copy  P clear " is 26 columns; the gap after it is 2.
+        assert_eq!(hint.content_w, 26);
+        assert_eq!(hint.sep_w, 2);
+        let (separator, body) = hint.spans.split_last().unwrap();
+        assert_eq!(separator.content, "  ");
+        assert_eq!(
+            separator.style,
+            Style::default(),
+            "the gap is outside the block"
+        );
+        for span in body {
+            assert_eq!(span.style.bg, Some(Color::Yellow), "{:?}", span.content);
+            assert_eq!(span.style.fg, Some(Color::Black), "{:?}", span.content);
+            assert!(
+                !span.style.add_modifier.contains(Modifier::DIM),
+                "{:?}",
+                span.content
+            );
+        }
+        for key in ["p", "P"] {
+            assert!(
+                body.iter()
+                    .any(|s| s.content == key && s.style.add_modifier.contains(Modifier::BOLD)),
+                "{key} is bold"
+            );
+        }
+        // Too narrow for both on one row: the block moves whole.
+        let lines = wrap_hints(
+            vec![key_pair("?", " help  "), status_chip(Color::Yellow)],
+            20,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(span_text(&lines[1]), " STATUS:  p copy  P clear   ");
     }
 
     #[test]
@@ -245,9 +293,7 @@ mod tests {
             key_pair("o", " op-log  "),
             key_pair("u", " update  "),
             key_pair("Z", " undo  "),
-            marker("STATUS ", Style::default().fg(Color::Red).bold()),
-            key_pair("p", " copy  "),
-            key_pair("P", " clear  "),
+            status_chip(Color::Red),
         ]
     }
 

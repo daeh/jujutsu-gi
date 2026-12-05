@@ -1,8 +1,9 @@
 use super::dialog_common::{
-    self, DialogLayout, HelpBinding, SyncMode, SyncModeInfo, TargetWorkspace,
+    self, DialogLayout, Footer, FooterKey, SyncMode, SyncModeInfo, TargetWorkspace,
 };
 use super::dialog_info::Diagram;
-use crate::{commands, jj_utils, jujutsu};
+use crate::jujutsu::OpHeadId;
+use crate::{commands, jj_utils, jujutsu, operations};
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear};
@@ -15,26 +16,33 @@ pub(crate) struct SyncDialog {
     pub source_path: std::path::PathBuf,
     pub targets: Vec<TargetWorkspace>,
     target_index: usize,
-    repo_root: std::path::PathBuf,
+    /// The anchored repository, carried so every recomputation this dialog
+    /// makes is re-validated against the repository the session anchored to.
+    ctx: crate::workspace_link::RepoContext,
     sync_info: Option<SyncModeInfo>,
     shortest_ids: HashMap<String, String>,
     /// Config workspace-path template (for singular-bookmark identification).
     workspace_path_template: String,
     /// Repository display name (for singular-bookmark identification).
     repo_name: String,
-    /// Cached singular bookmark for the source workspace.
-    src_singular_bookmark: Option<String>,
-    /// Cached singular bookmark for the current target workspace.
-    tgt_singular_bookmark: Option<String>,
+    /// The bookmark plan for the current target, produced by the same
+    /// `commands::plan_bookmarks` execution consumes. `None` means planning
+    /// failed; the notice carries why and the execute gate refuses.
+    bookmark_plan: Option<commands::BookmarkPlan>,
     /// Transient notices rendered at the top of the dialog (stale-refresh
     /// banner, snapshot failures). Cleared on target cycle.
     pub(crate) notice: Vec<String>,
     /// Op head at the last point the dialog's data was made fresh (open or an
     /// in-place stale refresh, both preceded by a snapshot). The execute gate
-    /// compares the *current* op head against this, not `sync_info.op_head` —
+    /// compares the *current* op head against this, not `sync_info.op_head`:
     /// `recompute()` re-stamps the latter to "now" on every target change,
     /// which would otherwise mask external movement from the gate.
-    pub(crate) freshness_baseline: String,
+    ///
+    /// `None` means there is no baseline to compare against, and the execute
+    /// gate refuses on it. A placeholder such as `""` would compare unequal to
+    /// every real head and read as "the repository moved", causing a refresh
+    /// loop rather than a refusal.
+    pub(crate) freshness_baseline: Option<OpHeadId>,
 }
 
 impl SyncDialog {
@@ -43,7 +51,7 @@ impl SyncDialog {
         source_path: std::path::PathBuf,
         targets: Vec<TargetWorkspace>,
         default_target_idx: usize,
-        repo_root: std::path::PathBuf,
+        ctx: crate::workspace_link::RepoContext,
         workspace_path_template: String,
         repo_name: String,
     ) -> Self {
@@ -52,30 +60,25 @@ impl SyncDialog {
             source_path,
             targets,
             target_index: default_target_idx,
-            repo_root,
+            ctx,
             sync_info: None,
             shortest_ids: HashMap::new(),
             workspace_path_template,
             repo_name,
-            src_singular_bookmark: None,
-            tgt_singular_bookmark: None,
+            bookmark_plan: None,
             notice: Vec::new(),
-            freshness_baseline: String::new(),
+            freshness_baseline: None,
         };
         dialog.recompute();
         // Baseline = op head when this dialog's data was first made fresh
         // (the open handler snapshotted via refresh() immediately before).
-        dialog.freshness_baseline = dialog
-            .sync_info
-            .as_ref()
-            .map(|i| i.op_head.clone())
-            .unwrap_or_default();
+        dialog.freshness_baseline = dialog.sync_info.as_ref().map(|i| i.op_head.clone());
         dialog
     }
 
     /// Re-anchor the freshness baseline (call after an in-place refresh, whose
     /// snapshot makes the data current again).
-    pub(crate) fn set_freshness_baseline(&mut self, op_head: String) {
+    pub(crate) fn set_freshness_baseline(&mut self, op_head: Option<OpHeadId>) {
         self.freshness_baseline = op_head;
     }
 
@@ -130,7 +133,7 @@ impl SyncDialog {
 
     pub(crate) fn handle_key(&mut self, key: KeyCode) {
         let len = self.targets.len();
-        // With 0 or 1 target there is nothing to cycle — return before the
+        // With 0 or 1 target there is nothing to cycle, so return before the
         // cycle branches so a single-target dialog's stale-refresh banner is
         // not cleared by a no-op Left/Right.
         if len <= 1 {
@@ -169,11 +172,51 @@ impl SyncDialog {
             return;
         };
         let tgt_owned = target.name.clone();
-        let repo = &self.repo_root;
+        let ctx = &self.ctx;
 
-        let info = commands::detect_sync_mode(repo, &self.source_name, &tgt_owned);
+        // A failed op-head read is not a sync mode, so it cannot be carried as
+        // `SyncMode::Error`: that variant still names a *baseline*, and there
+        // isn't one. No cached info means the execute gate refuses.
+        let info = match commands::detect_sync_mode(ctx, &self.source_name, &tgt_owned) {
+            Ok(info) => info,
+            Err(e) => {
+                self.notice
+                    .push(format!("could not read repository state: {e:#}"));
+                self.sync_info = None;
+                self.shortest_ids.clear();
+                return;
+            }
+        };
 
-        // Batch-resolve shortest prefixes for display.
+        // Plan the bookmark placements from the same producer execution uses,
+        // so the preview names the revisions the placement will use. A planning
+        // failure is surfaced and blocks confirmation; it is never read as "this
+        // workspace has no bookmark", which would omit a line the executor
+        // still acts on.
+        self.bookmark_plan = if matches!(info.mode, SyncMode::Error(_)) {
+            // Nothing to plan, and the preview already names the error.
+            None
+        } else {
+            match commands::plan_bookmarks(
+                ctx,
+                commands::ResolvedOperation::Sync,
+                &info,
+                &self.source_name,
+                &tgt_owned,
+                &self.workspace_path_template,
+                &self.repo_name,
+            ) {
+                Ok(plan) => Some(plan),
+                Err(e) => {
+                    self.notice.push(format!("bookmark planning failed: {e:#}"));
+                    None
+                }
+            }
+        };
+
+        // Batch-resolve shortest prefixes for display, including every planned
+        // destination: a preview must name a destination by a prefix jj proved
+        // unique, or in full.
         let mut all_ids: Vec<&str> = vec![&info.src_effective_head, &info.tgt_effective_head];
         all_ids.push(&info.src_actual_head);
         all_ids.push(&info.tgt_actual_head);
@@ -183,30 +226,46 @@ impl SyncDialog {
         if let Some(id) = &info.tgt_trivial_id {
             all_ids.push(id);
         }
-        self.shortest_ids = jujutsu::shortest_change_ids(repo, &all_ids);
+        if let Some(plan) = &self.bookmark_plan {
+            all_ids.extend(
+                plan.fingerprint
+                    .destinations
+                    .iter()
+                    .map(crate::commands::ChangeId::as_str),
+            );
+        }
+        self.shortest_ids = match jujutsu::shortest_change_ids(ctx, &all_ids) {
+            Ok(map) => map,
+            Err(e) => {
+                self.notice
+                    .push(format!("could not shorten change ids: {e:#}"));
+                HashMap::new()
+            }
+        };
 
         self.sync_info = Some(info);
-
-        // Cache singular bookmarks for both workspaces.
-        let ws_tmpl = &self.workspace_path_template;
-        let rn = &self.repo_name;
-        self.src_singular_bookmark =
-            jj_utils::identify_singular_bookmark(repo, ws_tmpl, rn, &self.source_name)
-                .map(|(name, _)| name);
-        self.tgt_singular_bookmark =
-            jj_utils::identify_singular_bookmark(repo, ws_tmpl, rn, &tgt_owned)
-                .map(|(name, _)| name);
     }
 
-    /// Look up the shortest prefix for a change ID from the cache.
+    /// The plan the preview renders and the deferred execution consumes.
+    pub(crate) fn bookmark_plan(&self) -> Option<&commands::BookmarkPlan> {
+        self.bookmark_plan.as_ref()
+    }
+
+    /// The shortest prefix jj proved unique, or the full id.
     fn shortest<'a>(&'a self, id: &'a str) -> &'a str {
-        self.shortest_ids
-            .get(id)
-            .map(|s| s.as_str())
-            .unwrap_or(&id[..id.len().min(4)])
+        dialog_common::prefix_or_full(&self.shortest_ids, id)
     }
 
     /// Whether the current target has an actionable sync operation (not InSync/Error).
+    /// `y`/`Enter` runs the operation the sync mode calls for; it is dim when
+    /// there is none.
+    pub(crate) fn footer(&self) -> Footer<'static> {
+        Footer::new(vec![
+            accept_key(self.sync_info.as_ref().map(|info| &info.mode)),
+            FooterKey::secondary("Esc", "cancel"),
+        ])
+    }
+
     pub(crate) fn has_operation(&self) -> bool {
         self.sync_info
             .as_ref()
@@ -238,7 +297,7 @@ impl SyncDialog {
                 cmds.push(Line::from(vec![lit("already in sync")]));
             }
             SyncMode::SourceOnly => {
-                // Source has new work — fast-forward target.
+                // Source has new work: fast-forward target.
                 let detail = format!("{tgt}@ to {src}@{src_short}");
                 let msg_text = jj_utils::make_desc(jj_utils::Op::FastForward, Some(&detail));
                 cmds.push(Line::from(vec![
@@ -261,7 +320,7 @@ impl SyncDialog {
                 }
             }
             SyncMode::TargetOnly => {
-                // Target has new work — fast-forward source.
+                // Target has new work: fast-forward source.
                 let detail = format!("{src}@ to {tgt}@{tgt_short}");
                 let msg_text = jj_utils::make_desc(jj_utils::Op::FastForward, Some(&detail));
                 cmds.push(Line::from(vec![
@@ -284,21 +343,30 @@ impl SyncDialog {
                 }
             }
             SyncMode::Diverged => {
-                let src_at_short = s(&info.src_actual_head);
-                let tgt_at_short = s(&info.tgt_actual_head);
-
-                let detail = format!("{tgt}@{tgt_short} into {src}@{src_short}");
+                // `operations::merge` merges the *effective* heads and labels
+                // the merge with `merge_detail`'s shape. Rendering the actual
+                // heads and `merge_abandon_parents_old`'s "X into Y" wording
+                // described a different operation than sync runs.
+                let detail = operations::merge_detail(
+                    src,
+                    &info.src_effective_head,
+                    tgt,
+                    &info.tgt_effective_head,
+                );
                 let msg_text = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
                 cmds.push(Line::from(vec![
                     lit("jj new "),
-                    rev(&src_at_short),
+                    rev(&src_short),
                     lit(" "),
-                    rev(&tgt_at_short),
+                    rev(&tgt_short),
                     lit(" -m "),
                     quoted_msg(&msg_text),
                 ]));
+                // The source's step runs in the workspace the merge was
+                // created in, so `jj new` takes no parent argument; only the
+                // target's names the merge explicitly.
                 cmds.push(Line::from(vec![
-                    lit(&format!("[{src}] jj new <merge> -m ")),
+                    lit(&format!("[{src}] jj new -m ")),
                     quoted_msg(&step_msg_text),
                 ]));
                 cmds.push(Line::from(vec![
@@ -323,32 +391,17 @@ impl SyncDialog {
             }
         }
 
-        // Singular bookmark auto-advance commands (cached in recompute()).
-        // After sync, each workspace's singular bookmark advances to its @.
-        if !matches!(info.mode, SyncMode::InSync | SyncMode::Error(_)) {
-            let src_escaped = jujutsu::escape_revset_string(src);
-            let tgt_escaped = jujutsu::escape_revset_string(tgt);
-
-            // Source bookmark — advances when source gets a new head.
-            if matches!(info.mode, SyncMode::TargetOnly | SyncMode::Diverged)
-                && let Some(bm) = &self.src_singular_bookmark
-            {
-                cmds.push(Line::from(vec![
-                    lit("jj bookmark set --allow-backwards --revision "),
-                    rev(&format!("\"{src_escaped}\"@")),
-                    lit(&format!(" -- {bm}")),
-                ]));
-            }
-            // Target bookmark — advances when target gets a new head.
-            if matches!(info.mode, SyncMode::SourceOnly | SyncMode::Diverged)
-                && let Some(bm) = &self.tgt_singular_bookmark
-            {
-                cmds.push(Line::from(vec![
-                    lit("jj bookmark set --allow-backwards --revision "),
-                    rev(&format!("\"{tgt_escaped}\"@")),
-                    lit(&format!(" -- {bm}")),
-                ]));
-            }
+        // Singular bookmark placements, rendered from the plan execution
+        // consumes. Printing `"<ws>"@` would name the workspace's *actual*
+        // head after the operation, which after a sync is the trivial
+        // step-forward revision, not where the bookmark lands. Gating each
+        // line on the sync mode would drop the source line in `SourceOnly` and
+        // the target line in `TargetOnly`, even though both bookmarks move.
+        if let Some(plan) = &self.bookmark_plan {
+            cmds.extend(dialog_common::bookmark_plan_commands(
+                plan,
+                &self.shortest_ids,
+            ));
         }
 
         cmds
@@ -402,7 +455,13 @@ impl SyncDialog {
         let cmd_lines = cmds.len() as u16;
         let bottom_h =
             dialog_common::bottom_section_height(cmd_lines, diagram_info.as_ref(), inner.width);
-        let top_h = inner.height.saturating_sub(bottom_h);
+        // Notices, including a stale refusal's two rows, take priority over
+        // the preview when the pane is short.
+        let top_h = inner
+            .height
+            .saturating_sub(bottom_h)
+            .max(self.notice.len() as u16)
+            .min(inner.height);
 
         let mut layout = DialogLayout::new(inner, top_h);
 
@@ -453,33 +512,7 @@ impl SyncDialog {
 
         layout.gap();
 
-        // Help box (cancel / accept)
-        let action = match mi.mode {
-            SyncMode::InSync | SyncMode::Error(_) => "",
-            SyncMode::SourceOnly | SyncMode::TargetOnly => "fast-forward",
-            SyncMode::Diverged => "merge",
-        };
-        let accept_style = if action.is_empty() {
-            Style::default().dim()
-        } else {
-            Style::default().fg(Color::Green).bold()
-        };
-        let accept_label = if action.is_empty() { "accept" } else { action };
-        layout.draw_help_box(
-            frame,
-            &[
-                HelpBinding {
-                    key: "Esc",
-                    label: "cancel",
-                    style: Style::default().bold(),
-                },
-                HelpBinding {
-                    key: "y/Enter",
-                    label: accept_label,
-                    style: accept_style,
-                },
-            ],
-        );
+        layout.draw_help_box(frame, &self.footer());
 
         // --- BOTTOM: command preview + info diagram ---
         dialog_common::draw_command_preview(
@@ -489,5 +522,41 @@ impl SyncDialog {
             &cmds,
             diagram_info.as_ref(),
         );
+    }
+}
+
+/// Sync's main key, labelled with the operation it would run and available
+/// only when there is one.
+fn accept_key(mode: Option<&SyncMode>) -> FooterKey<'static> {
+    let (label, available) = match mode {
+        Some(SyncMode::SourceOnly | SyncMode::TargetOnly) => ("fast-forward", true),
+        Some(SyncMode::Diverged) => ("merge", true),
+        Some(SyncMode::InSync | SyncMode::Error(_)) | None => ("accept", false),
+    };
+    FooterKey::proceed("y/Enter", label).available(available)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::dialog_common::KeyRole;
+
+    #[test]
+    fn sync_footer_dims_when_in_sync() {
+        let cases = [
+            (None, "accept", false),
+            (Some(SyncMode::InSync), "accept", false),
+            (Some(SyncMode::Error("boom".to_string())), "accept", false),
+            (Some(SyncMode::SourceOnly), "fast-forward", true),
+            (Some(SyncMode::TargetOnly), "fast-forward", true),
+            (Some(SyncMode::Diverged), "merge", true),
+        ];
+        for (mode, label, available) in cases {
+            let key = accept_key(mode.as_ref());
+            assert_eq!(key.keys, "y/Enter", "{label}");
+            assert_eq!(key.label, label, "{label}");
+            assert_eq!(key.role, KeyRole::Proceed, "{label}");
+            assert_eq!(key.available, available, "{label}");
+        }
     }
 }

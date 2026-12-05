@@ -1,5 +1,5 @@
 use crate::action_history::ActionRecord;
-use crate::jujutsu::Operation;
+use crate::jujutsu::{OpHeadId, Operation};
 use crate::text_utils;
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
@@ -28,7 +28,7 @@ pub(crate) struct OpLogPane {
     /// Cached op-show text for the currently selected operation.
     detail_text: Option<String>,
     /// Operation ID corresponding to `detail_text`.
-    detail_op_id: Option<String>,
+    detail_op_id: Option<OpHeadId>,
     detail_scroll: u16,
     detail_content_height: u16,
     /// Cached area of the list pane (for mouse hit-testing).
@@ -40,14 +40,14 @@ pub(crate) struct OpLogPane {
     /// Cached number of visible rows in the list area.
     list_visible_height: u16,
     /// Pre/post op ID pairs from the action history, for coloring.
-    action_ranges: Vec<(String, String)>,
-    /// Per-filtered-index color: None = not a ji action, Some(idx) = JI_COLORS index.
+    action_ranges: Vec<(OpHeadId, OpHeadId)>,
+    /// Per-filtered-index color: None = not a ji action, Some(idx) = `JI_COLORS` index.
     color_map: Vec<Option<usize>>,
 }
 
 impl OpLogPane {
     pub(crate) fn new(operations: Vec<Operation>, action_records: &[ActionRecord]) -> Self {
-        let action_ranges: Vec<(String, String)> = action_records
+        let action_ranges: Vec<(OpHeadId, OpHeadId)> = action_records
             .iter()
             .map(|r| (r.pre_op_id.clone(), r.post_op_id.clone()))
             .collect();
@@ -139,8 +139,8 @@ impl OpLogPane {
 
     /// Compute per-item color assignments based on action history ranges.
     ///
-    /// The op log is ordered newest-first. For each action record, post_op_id
-    /// is newer (lower index) and pre_op_id is older (higher index). Operations
+    /// The op log is ordered newest-first. For each action record, `post_op_id`
+    /// is newer (lower index) and `pre_op_id` is older (higher index). Operations
     /// between them (inclusive of post, exclusive of pre) belong to that action.
     fn rebuild_color_map(&mut self) {
         self.color_map = vec![None; self.filtered_indices.len()];
@@ -160,8 +160,8 @@ impl OpLogPane {
                 let start = post_i.min(pre_i);
                 let end = post_i.max(pre_i);
                 let color_idx = action_idx % JI_COLORS.len();
-                for i in start..end {
-                    self.color_map[i] = Some(color_idx);
+                for slot in &mut self.color_map[start..end] {
+                    *slot = Some(color_idx);
                 }
             }
         }
@@ -267,16 +267,16 @@ impl OpLogPane {
     }
 
     /// Set the cached op-show detail text for a given operation.
-    pub(crate) fn set_detail(&mut self, op_id: &str, text: String) {
-        self.detail_op_id = Some(op_id.to_string());
+    pub(crate) fn set_detail(&mut self, op_id: &OpHeadId, text: String) {
+        self.detail_op_id = Some(op_id.clone());
         self.detail_text = Some(text);
         self.detail_scroll = 0;
     }
 
-    /// Returns the op_id that needs detail fetching, if the cache is stale.
-    pub(crate) fn needs_detail_fetch(&self) -> Option<&str> {
+    /// Returns the `op_id` that needs detail fetching, if the cache is stale.
+    pub(crate) fn needs_detail_fetch(&self) -> Option<&OpHeadId> {
         let op = self.selected_operation()?;
-        if self.detail_op_id.as_deref() == Some(&op.id) {
+        if self.detail_op_id.as_ref() == Some(&op.id) {
             None
         } else {
             Some(&op.id)
@@ -363,7 +363,7 @@ impl OpLogPane {
                     Style::default().fg(Color::Yellow)
                 };
 
-                let time_str = extract_time(&op.timestamp);
+                let time_str = &op.time;
 
                 let desc_width = list_chunks[1]
                     .width
@@ -381,7 +381,13 @@ impl OpLogPane {
                 let line = Line::from(vec![
                     Span::styled(gutter, gutter_style),
                     Span::styled(
-                        format!("{:<ID_W$}", &op.id[..op.id.len().min(ID_W - 1)]),
+                        // An `OpHeadId` is 128 ASCII hex digits, so the slice
+                        // cannot panic; `min` keeps the draw path panic-free
+                        // without relying on that invariant.
+                        format!("{:<ID_W$}", {
+                            let id = op.id.as_str();
+                            &id[..id.len().min(ID_W - 1)]
+                        }),
                         id_style,
                     ),
                     Span::styled(desc, desc_style),
@@ -440,19 +446,6 @@ impl OpLogPane {
         // Render pre-wrapped help lines (built before the layout split).
         frame.render_widget(Paragraph::new(Text::from(help_lines)), detail_chunks[1]);
     }
-}
-
-/// Extract "HH:MM" from a jj timestamp like "2026-04-10 00:52:43.436 -04:00".
-fn extract_time(ts: &str) -> String {
-    // Find the time portion after the date
-    let parts: Vec<&str> = ts.split_whitespace().collect();
-    if parts.len() >= 2 {
-        // parts[1] is "HH:MM:SS.mmm"
-        if let Some(hhmm) = parts[1].get(..5) {
-            return hhmm.to_string();
-        }
-    }
-    String::new()
 }
 
 /// Apply basic syntax coloring to op-show output.

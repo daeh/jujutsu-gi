@@ -1,13 +1,19 @@
+use crate::mutation_rev::MutationRev;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
+use crate::workspace_link::{AssessedWorkspace, RepoContext};
 use crate::{jj_utils, jujutsu, jujutsu::RevisionInfo, operations};
 
 use super::types::{BookmarkAction, CloseMethod, CloseTransferResult, Operation, SyncModeInfo};
 
 /// Parameters for a close operation.
 pub struct CloseParams<'a> {
-    pub repo_root: &'a Path,
+    /// The repository this operation is anchored to, and the sole provider of
+    /// its root. Discovered once per CLI command or TUI session. There is no
+    /// `repo_root` field beside it: one would allow assessing against one root
+    /// and acting on another.
+    pub ctx: &'a RepoContext,
     pub source_name: &'a str,
     pub source_path: &'a Path,
     pub target_name: &'a str,
@@ -34,7 +40,6 @@ pub struct CloseParams<'a> {
 /// remaining `&'a str` / `&'a Path` fields are also borrowed;
 /// `author: Option<String>` becomes `author.as_deref()`.
 pub struct CloseParamsOwned {
-    pub repo_root: PathBuf,
     pub source_name: String,
     pub source_path: PathBuf,
     pub target_name: String,
@@ -51,9 +56,21 @@ pub struct CloseParamsOwned {
     pub preserve_finder_xattrs: bool,
 }
 
+/// Repair a directly-mutated workspace's staleness, as a post-operation error
+/// on failure rather than a discarded result.
+fn update_stale_or_error(
+    ctx: &RepoContext,
+    ws: &AssessedWorkspace,
+) -> Vec<super::types::PostOperationError> {
+    match jujutsu::update_workspace_stale(ctx, ws) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![super::types::PostOperationError::from_anyhow(&e)],
+    }
+}
+
 /// Execute close, computing sync info fresh.
 pub fn close(params: &CloseParams<'_>) -> Result<CloseTransferResult> {
-    let info = super::detect_sync_mode(params.repo_root, params.source_name, params.target_name);
+    let info = super::detect_sync_mode(params.ctx, params.source_name, params.target_name)?;
     close_with_info(params, &info)
 }
 
@@ -62,13 +79,13 @@ pub fn close_with_info(
     params: &CloseParams<'_>,
     info: &SyncModeInfo,
 ) -> Result<CloseTransferResult> {
-    let repo = params.repo_root;
+    let ctx = params.ctx;
 
     // Resolve adaptive to concrete operation.
     let operation = match params.method {
         CloseMethod::Adaptive => super::resolve_adaptive_close(&info.mode)?,
         CloseMethod::Merge => Operation::MergeClose,
-        CloseMethod::SquashMerge => Operation::MergeSquashClose,
+        CloseMethod::Squash => Operation::SquashClose,
         CloseMethod::FastForward => Operation::FastForwardTargetClose,
         CloseMethod::Detach => Operation::Detach,
         CloseMethod::Abandon => Operation::Abandon,
@@ -76,7 +93,7 @@ pub fn close_with_info(
 
     // Sync-state-consuming methods cannot run off an Error-mode info.
     // Disposal ops (Detach/Abandon) don't consume sync state and may proceed
-    // with one — their freshness is still validated below (Error infos carry
+    // with one; their freshness is still validated below (Error infos carry
     // the real op head).
     if !matches!(operation, Operation::Detach | Operation::Abandon)
         && let super::types::SyncMode::Error(e) = &info.mode
@@ -84,13 +101,39 @@ pub fn close_with_info(
         bail!("sync state could not be determined: {e}");
     }
 
-    // Validate head info — strict mode for all close methods, including
+    // Freeze the bookmark plan before any gate runs. Every destination is a
+    // pre-operation value (the effective heads, the surviving squash root,
+    // detach's pre-forget head), a planning failure must block the mutation
+    // rather than surface after it, and the gates below re-prove *this* plan
+    // rather than accepting one planned after the fact.
+    let plan = super::plan_bookmarks(
+        ctx,
+        super::ResolvedOperation::Concrete(operation),
+        info,
+        params.source_name,
+        params.target_name,
+        params.workspace_path_template,
+        params.repo_name,
+    )?;
+    let guard = super::PlanGuard {
+        plan: &plan,
+        workspace_path_template: params.workspace_path_template,
+        repo_name: params.repo_name,
+    };
+
+    // Validate head info: strict mode for all close methods, including
     // Detach/Abandon: the close plan spans revisions,
     // bookmarks, and target entries beyond SyncModeInfo, so any op-head
     // movement since `info` was computed bails rather than executing a
     // possibly divergent plan. Heads and lca come from the validated info.
-    let validated =
-        super::validate_head_info(repo, info, params.source_name, params.target_name, false)?;
+    let validated = super::validate_head_info(
+        ctx,
+        info,
+        params.source_name,
+        params.target_name,
+        false,
+        Some(guard),
+    )?;
 
     // Execution-time freshness + protection (all workspaces, fail-loud):
     // broad descendant-first snapshot + snapshot-only revalidation. Disposal
@@ -102,7 +145,7 @@ pub fn close_with_info(
         && !params.target_change_id.is_empty())
     .then_some(params.target_change_id);
     let fresh = super::prepare_execution_freshness(
-        repo,
+        params.ctx,
         &validated,
         params.source_name,
         params.source_path,
@@ -112,252 +155,348 @@ pub fn close_with_info(
         !disposal,
         advance_id,
         params.preserve_finder_xattrs,
+        Some(guard),
     )?;
+    // Every skip the phase made must reach the user, whatever happens next.
+    let advisories: Vec<String> = fresh
+        .skipped
+        .iter()
+        .map(super::SkippedWorkspace::advisory)
+        .collect();
     let validated = fresh.info;
-    let src_hi = validated.src_head_info();
-    let tgt_hi = validated.tgt_head_info();
-    let src = operations::WsRef {
-        name: params.source_name,
-        path: params.source_path,
-        info: &src_hi,
-    };
-    let tgt = operations::WsRef {
-        name: params.target_name,
-        path: params.target_path,
-        info: &tgt_hi,
-    };
 
-    // Predict which third-party workspaces will become stale (post-phase,
-    // pre-op query; reporting/resolution only — edit survival is already
-    // covered by the protection snapshot above).
-    let abandoned_ids: Vec<&str> = match operation {
-        Operation::Abandon => params
-            .revisions
-            .iter()
-            .map(|r| r.change_id.as_str())
-            .collect(),
-        _ => vec![],
-    };
-    // Abandon's target is not involved: a workspace descending from the
-    // abandoned revisions must stay in the resolution/report set even if it
-    // is the named target.
-    let involved: Vec<&str> = if matches!(operation, Operation::Abandon) {
-        vec![params.source_name]
-    } else {
-        vec![params.source_name, params.target_name]
-    };
-    let predicted_stale =
-        super::predict_stale_workspaces(repo, operation, &validated, &abandoned_ids, &involved);
+    // The rest of the body runs inside this closure, `?` included, so every
+    // later error gets the advisories attached.
+    //
+    // Advisories raised inside the closure that must survive a later error.
+    // `attach_advisories` runs outside the closure, and a `Vec` declared inside
+    // is dropped by `?`.
+    let late_advisories = operations::LateAdvisories::default();
+    let outcome = (|| -> Result<CloseTransferResult> {
+        let src_hi = validated.src_head_info();
+        let tgt_hi = validated.tgt_head_info();
+        // The handles the protection phase assessed, not the caller's paths:
+        // every jj call the operation makes inside these workspaces revalidates
+        // them, and only an assessed handle carries the identity to compare
+        // against.
+        //
+        // The source is always involved, so its handle is resolved up front.
+        // The target is not: disposal (Detach/Abandon) passes
+        // `target_involved = false`, so a broken target is legitimately skipped
+        // by the phase and has no handle at all. Resolving it here would turn
+        // that skip into a hard failure of an operation that never touches it,
+        // so each arm that consumes the target resolves it for itself.
+        let src = operations::WsRef {
+            ws: super::involved_workspace(&fresh.ws_paths, params.source_name)?,
+            info: &src_hi,
+        };
+        let target = || -> Result<operations::WsRef<'_>> {
+            Ok(operations::WsRef {
+                ws: super::involved_workspace(&fresh.ws_paths, params.target_name)?,
+                info: &tgt_hi,
+            })
+        };
 
-    // Detach resolves the source effective head before forget.
-    let mut detach_src_head: Option<String> = None;
+        // Retain the directory a confirmed `--delete-files` will remove before
+        // the operation forgets the workspace: once the registration is gone,
+        // nothing ji holds can establish its identity. Deletion is deferred past
+        // a TUI confirmation prompt, so `RetainedDir::recheck` later proves the
+        // pathname still leads here.
+        //
+        // Taken from the assessed handle, not `RetainedDir::capture` on the
+        // path, which would retain whatever is at that pathname now rather than
+        // the directory the protection phase accepted. The handle also proves
+        // the directory exists.
+        let source_dir = src.ws.retained();
+        let closes_current = ctx.is_current_workspace(&source_dir);
+        let pending_removal = params.delete_files.then_some(source_dir);
 
-    // Warnings from non-critical cleanup during operations.
-    let mut op_warnings: Vec<String> = Vec::new();
-
-    // Execute the operation.
-    match operation {
-        Operation::MergeClose => {
-            // Safety: source @ will lose workspace status. Warn if undescribed work.
-            let src_revset = jj_utils::ws_head_revset(params.source_name);
-            if let jj_utils::RevisionSafety::AtRisk { change_id } =
-                jj_utils::check_revision_safety(repo, &src_revset, Some(params.source_path))?
-            {
-                op_warnings.push(format!(
-                    "source workspace {} has undescribed work in {change_id}; \
-                     it will be preserved as a merge parent but may be hard to find",
-                    params.source_name,
-                ));
-            }
-            op_warnings.extend(operations::merge_close(repo, src, tgt, params.author)?);
-            // Resolve target staleness from the --ignore-working-copy mutation
-            // (see sync.rs / transfer.rs for the full rationale).
-            let _ = jujutsu::update_workspace_stale(params.target_path);
+        // Predict which third-party workspaces will become stale (post-phase,
+        // pre-op query; reporting/resolution only, since edit survival is already
+        // covered by the protection snapshot above).
+        let abandoned_ids: Vec<&str> = match operation {
+            Operation::Abandon => params
+                .revisions
+                .iter()
+                .map(|r| r.change_id.as_str())
+                .collect(),
+            _ => vec![],
+        };
+        // Abandon's target is not involved: a workspace descending from the
+        // abandoned revisions must stay in the resolution/report set even if it
+        // is the named target.
+        let involved: Vec<&str> = if matches!(operation, Operation::Abandon) {
+            vec![params.source_name]
+        } else {
+            vec![params.source_name, params.target_name]
+        };
+        // Warnings from non-critical cleanup during operations.
+        let mut op_warnings: Vec<String> = Vec::new();
+        // A failed prediction is a warning, not an abort: the protection
+        // snapshot already covered edit survival, so only post-operation
+        // reporting and auto-resolution are lost. The advisory keeps a failed
+        // prediction from reading as "nothing will become stale".
+        //
+        // It goes to `late_advisories`, not `op_warnings`, because these
+        // operations are not atomic at this layer: `squash_close` forgets the
+        // source before later calls can fail, abandonment forgets the workspace
+        // before a later query can fail. On any of those paths `op_warnings` is
+        // dropped with the closure, and the user would see the later error
+        // without learning that third-party staleness was never predicted.
+        let (predicted_stale, prediction_advisory) = super::prediction_or_advisory(
+            super::predict_stale_workspaces(ctx, operation, &validated, &abandoned_ids, &involved),
+        );
+        if let Some(advisory) = prediction_advisory {
+            late_advisories.push(advisory);
         }
-        Operation::MergeSquashClose => {
-            // Safety: source @ will lose workspace status. Warn if undescribed work.
-            let src_revset = jj_utils::ws_head_revset(params.source_name);
-            if let jj_utils::RevisionSafety::AtRisk { change_id } =
-                jj_utils::check_revision_safety(repo, &src_revset, Some(params.source_path))?
-            {
-                op_warnings.push(format!(
-                    "source workspace {} has undescribed work in {change_id}; \
-                     it will be squashed but the revision may be hard to find",
-                    params.source_name,
-                ));
-            }
-            op_warnings.extend(operations::merge_squash_close(
-                repo,
-                src,
-                tgt,
-                &validated.lca,
-                params.author,
-            )?);
-            // Resolve target staleness from the --ignore-working-copy mutation.
-            let _ = jujutsu::update_workspace_stale(params.target_path);
-        }
-        Operation::FastForwardTargetClose => {
-            // Safety: target @ is displaced by jj edit. The head check would
-            // short-circuit (target always has source-chain descendants), so
-            // use check_working_copy_safety which skips it.
-            if tgt_hi.trivial_id.is_none() {
-                let tgt_revset = jj_utils::ws_head_revset(params.target_name);
+        // The merge this operation created, if any; `NewMerge` resolves to it.
+        let mut merge_id: Option<String> = None;
+        // The target is directly mutated, so failing to repair its staleness
+        // is a failure of the operation rather than an incidental warning.
+        let mut stale_repair_errors: Vec<super::types::PostOperationError> = Vec::new();
+
+        // Execute the operation.
+        match operation {
+            Operation::MergeClose => {
+                // Safety: source @ will lose workspace status. Warn if undescribed work.
+                let src_revset = jj_utils::ws_head_revset(params.source_name);
                 if let jj_utils::RevisionSafety::AtRisk { change_id } =
-                    jj_utils::check_working_copy_safety(repo, &tgt_revset, params.target_path)?
+                    jj_utils::check_revision_safety(ctx, &src_revset, Some(src.ws))?
+                {
+                    op_warnings.push(format!(
+                        "source workspace {} has undescribed work in {change_id}; \
+                     it will be preserved as a merge parent but may be hard to find",
+                        params.source_name,
+                    ));
+                }
+                let outcome = operations::merge_close(
+                    ctx,
+                    src,
+                    target()?,
+                    params.author,
+                    &late_advisories,
+                    &fresh.recovery,
+                )?;
+                merge_id = outcome.merge_id;
+                op_warnings.extend(outcome.warnings);
+                // The --ignore-working-copy mutation leaves the target stale.
+                stale_repair_errors.extend(update_stale_or_error(ctx, target()?.ws));
+            }
+            Operation::SquashClose => {
+                // Safety: source @ will lose workspace status. Warn if undescribed work.
+                let src_revset = jj_utils::ws_head_revset(params.source_name);
+                if let jj_utils::RevisionSafety::AtRisk { change_id } =
+                    jj_utils::check_revision_safety(ctx, &src_revset, Some(src.ws))?
+                {
+                    op_warnings.push(format!(
+                        "source workspace {} has undescribed work in {change_id}; \
+                     it will be squashed but the revision may be hard to find",
+                        params.source_name,
+                    ));
+                }
+                let outcome = operations::squash_close(
+                    ctx,
+                    src,
+                    target()?,
+                    &validated.lca,
+                    params.author,
+                    &late_advisories,
+                    &fresh.recovery,
+                )?;
+                merge_id = outcome.merge_id;
+                op_warnings.extend(outcome.warnings);
+                // The --ignore-working-copy mutation leaves the target stale.
+                stale_repair_errors.extend(update_stale_or_error(ctx, target()?.ws));
+            }
+            Operation::FastForwardTargetClose => {
+                // Safety: target @ is displaced by jj edit. The head check would
+                // short-circuit (target always has source-chain descendants), so
+                // use check_working_copy_safety which skips it.
+                if tgt_hi.trivial_id.is_none() {
+                    let tgt_revset = jj_utils::ws_head_revset(params.target_name);
+                    if let jj_utils::RevisionSafety::AtRisk { change_id } =
+                        jj_utils::check_working_copy_safety(ctx, &tgt_revset, target()?.ws)?
+                    {
+                        bail!(
+                            "target workspace {} has undescribed work in {change_id}; \
+                         describe the revision first, or use a merge-close instead",
+                            params.target_name,
+                        );
+                    }
+                }
+                op_warnings = operations::fast_forward_close(
+                    ctx,
+                    src,
+                    target()?.ws,
+                    &tgt_hi,
+                    &late_advisories,
+                    &fresh.recovery,
+                )?
+                .warnings;
+                // Resolve target staleness from the jj edit (Live policy): target
+                // @ was reassigned, source workspace's WC operation lags.
+                stale_repair_errors.extend(update_stale_or_error(ctx, target()?.ws));
+            }
+            Operation::Detach => {
+                // Safety: source @ will lose workspace status.
+                let src_revset = jj_utils::ws_head_revset(params.source_name);
+                if let jj_utils::RevisionSafety::AtRisk { change_id } =
+                    jj_utils::check_revision_safety(ctx, &src_revset, Some(src.ws))?
                 {
                     bail!(
-                        "target workspace {} has undescribed work in {change_id}; \
-                         describe the revision first, or use a merge-close instead",
-                        params.target_name,
+                        "workspace {} has undescribed work in {change_id}; \
+                     describe the revision before detaching",
+                        params.source_name,
                     );
                 }
+                late_advisories.jj_warnings(operations::forget_workspace(
+                    ctx,
+                    src.ws,
+                    &fresh.recovery,
+                )?);
             }
-            op_warnings = operations::fast_forward_close(repo, src, params.target_path, &tgt_hi)?;
-            // Resolve target staleness from the jj edit (Live policy) — target
-            // @ was reassigned, source workspace's WC operation lags.
-            let _ = jujutsu::update_workspace_stale(params.target_path);
-        }
-        Operation::Detach => {
-            // Safety: source @ will lose workspace status.
-            let src_revset = jj_utils::ws_head_revset(params.source_name);
-            if let jj_utils::RevisionSafety::AtRisk { change_id } =
-                jj_utils::check_revision_safety(repo, &src_revset, Some(params.source_path))?
-            {
-                bail!(
-                    "workspace {} has undescribed work in {change_id}; \
-                     describe the revision before detaching",
-                    params.source_name,
-                );
-            }
-            // Resolve effective head before forget — workspace won't exist after.
-            detach_src_head = Some(jj_utils::find_effective_head(repo, params.source_name)?);
-            operations::forget_workspace(repo, params.source_path, params.source_name)?;
-        }
-        Operation::Abandon => {
-            // The frozen `revisions` list was computed when the dialog/CLI
-            // gathered state. Interior-chain inserts keep all HEAD change-ids
-            // stable (change ids survive rewrites), so op-head/plan checks
-            // cannot see a grown chain — verify the live set against the
-            // frozen set with the same producer definition (default-relative)
-            // before destroying anything.
-            let live = jj_utils::workspace_unique_change_ids(repo, params.source_name)?;
-            let live_set: std::collections::HashSet<&str> =
-                live.iter().map(String::as_str).collect();
-            let frozen_set: std::collections::HashSet<&str> = params
-                .revisions
-                .iter()
-                .map(|r| r.change_id.as_str())
-                .collect();
-            if live_set != frozen_set {
-                bail!("source revisions changed, please retry");
-            }
-            // Safety: entire unique chain is destroyed. Snapshot + check all revisions.
-            let ids: Vec<&str> = params
-                .revisions
-                .iter()
-                .map(|r| r.change_id.as_str())
-                .collect();
-            let at_risk = jj_utils::check_chain_safety(repo, &ids, Some(params.source_path))?;
-            if !at_risk.is_empty() {
-                bail!(
-                    "refusing to abandon: revisions {} have work with no description; \
+            Operation::Abandon => {
+                // The frozen `revisions` list was computed when the dialog/CLI
+                // gathered state. An interior-chain insert keeps every head
+                // change ID stable, so op-head/plan checks cannot see a grown
+                // chain. Verify the live set against the
+                // frozen set with the same producer definition (default-relative)
+                // before destroying anything.
+                let live = jj_utils::workspace_unique_change_ids(ctx, params.source_name)?;
+                let live_set: std::collections::HashSet<&str> =
+                    live.iter().map(String::as_str).collect();
+                let frozen_set: std::collections::HashSet<&str> = params
+                    .revisions
+                    .iter()
+                    .map(|r| r.change_id.as_str())
+                    .collect();
+                if live_set != frozen_set {
+                    bail!("source revisions changed, please retry");
+                }
+                // Safety: entire unique chain is destroyed. Snapshot + check all revisions.
+                let ids: Vec<&str> = params
+                    .revisions
+                    .iter()
+                    .map(|r| r.change_id.as_str())
+                    .collect();
+                let at_risk = jj_utils::check_chain_safety(ctx, &ids, Some(src.ws))?;
+                if !at_risk.is_empty() {
+                    bail!(
+                        "refusing to abandon: revisions {} have work with no description; \
                      describe them first",
-                    at_risk.join(", "),
-                );
-            }
-            operations::forget_workspace(repo, params.source_path, params.source_name)?;
-            if !ids.is_empty() {
-                // After forget, some revisions may have been auto-abandoned
-                // by jj (e.g. empty undescribed working-copy commits that lost
-                // workspace protection). Only abandon those that still exist.
-                let surviving = jj_utils::filter_existing_revisions(repo, &ids)?;
-                if !surviving.is_empty() {
-                    jujutsu::abandon_revisions(repo, &surviving)?;
+                        at_risk.join(", "),
+                    );
+                }
+                // Enforce the safety cap alongside the other pre-flight checks:
+                // `abandon_revisions` enforces it too, but only after the forget
+                // below, which would leave the workspace gone and the revisions
+                // in place on every attempt.
+                jujutsu::ensure_abandon_cap(ids.len())?;
+                late_advisories.jj_warnings(operations::forget_workspace(
+                    ctx,
+                    src.ws,
+                    &fresh.recovery,
+                )?);
+                if !ids.is_empty() {
+                    // After forget, some revisions may have been auto-abandoned
+                    // by jj (e.g. empty undescribed working-copy commits that lost
+                    // workspace protection). Only abandon those that still exist.
+                    let surviving = jj_utils::filter_existing_revisions(ctx, &ids)?;
+                    if !surviving.is_empty() {
+                        let surviving = surviving
+                            .iter()
+                            .map(|id| MutationRev::change(id))
+                            .collect::<Result<Vec<_>>>()?;
+                        jujutsu::abandon_revisions(ctx, &surviving)?;
+                    }
                 }
             }
+            _ => bail!("unexpected operation for close: {operation:?}"),
         }
-        _ => bail!("unexpected operation for close: {operation:?}"),
-    }
 
-    // Post-op: resolve predicted third-party stale workspaces — excluding
-    // any that were already stale pre-op (the protection phase's skip-set);
-    // those belong to the update-stale workflow and surface in the report.
-    let to_resolve: Vec<String> = predicted_stale
-        .iter()
-        .filter(|n| !fresh.stale_skipped.contains(n))
-        .cloned()
-        .collect();
-    super::resolve_predicted_stale(&to_resolve, &fresh.ws_paths);
+        // Post-op: resolve predicted third-party stale workspaces, excluding
+        // any that were already stale pre-op (the protection phase's skip-set);
+        // those belong to the update-stale workflow and surface in the report.
+        let to_resolve: Vec<String> = predicted_stale
+            .iter()
+            .filter(|n| !fresh.stale_skipped.contains(n))
+            // Report consistency: a workspace the phase skipped is not ours to
+            // materialize into. The guarantee comes from its absence from
+            // `ws_paths`, which `resolve_predicted_stale` iterates.
+            .filter(|n| !fresh.skipped.iter().any(|s| &&s.name == n))
+            .cloned()
+            .collect();
+        let third_party_stale =
+            super::resolve_predicted_stale(params.ctx, &to_resolve, &fresh.ws_paths);
 
-    // Post-op reports are kept by category so bookmark/cleanup failures are
-    // never mislabeled as workspace staleness.
-    let stale_warnings = super::post_op_stale(&fresh.ws_paths, &fresh.stale_skipped);
-    let mut warnings = op_warnings;
-    // All materializations (operation arms, update-stale, predicted-stale
-    // resolution) are done — restore Finder metadata and report link fidelity.
-    warnings.extend(fresh.xattr_guard.restore(&fresh.ws_paths));
-    let mut post_errors = Vec::new();
-
-    // Post-op: singular bookmarks.
-    let bm_result = super::post_op_bookmarks(
-        repo,
-        operation,
-        params.source_name,
-        params.target_name,
-        Some(&validated),
-        params.workspace_path_template,
-        params.repo_name,
-        params.bookmarks.clone(),
-        detach_src_head.as_deref(),
-    );
-    post_errors.extend(bm_result.errors);
-
-    // Post-op: manual bookmark action for remaining non-singular bookmarks.
-    if !bm_result.remaining.is_empty() {
-        let manual_errors = super::post_op_manual_bookmarks(
-            repo,
-            &bm_result.remaining,
-            params.bookmark_action,
-            params.target_change_id,
+        // Post-op reports are kept by category so bookmark/cleanup failures are
+        // never mislabeled as workspace staleness.
+        let stale_warnings =
+            super::post_op_stale(params.ctx, &fresh.ws_paths, &fresh.stale_skipped);
+        let mut warnings = op_warnings;
+        warnings.extend(third_party_stale);
+        let mut post_errors = stale_repair_errors;
+        // All materializations (operation arms, update-stale, predicted-stale
+        // resolution) are done: restore Finder metadata and report link
+        // fidelity. An identity refusal on an involved workspace goes to
+        // `post_errors`, so `post_errors` must exist before the restore.
+        super::fold_restore(
+            fresh.xattr_guard.restore(params.ctx, &fresh.ws_paths),
+            &mut warnings,
+            &mut post_errors,
         );
-        post_errors.extend(manual_errors);
-    }
 
-    // Bookmark policy has been applied above; discard only the former trivial
-    // prefix that is no longer pinned.
-    let mut cleanup_chains: Vec<&[String]> = Vec::new();
-    if !matches!(operation, Operation::Abandon) {
-        cleanup_chains.push(&src_hi.trivial_ids);
-    }
-    if matches!(
-        operation,
-        Operation::MergeClose | Operation::MergeSquashClose | Operation::FastForwardTargetClose
-    ) {
-        cleanup_chains.push(&tgt_hi.trivial_ids);
-    }
-    for chain in cleanup_chains {
-        let ids: Vec<&str> = chain.iter().map(String::as_str).collect();
-        if let Err(e) = jj_utils::abandon_trivial_heads(repo, &ids) {
-            post_errors.push(super::types::PostOperationError::from_anyhow(&e));
+        // Post-op: singular bookmarks, from the plan frozen before the operation.
+        let bm_result = super::apply_bookmark_plan(
+            ctx,
+            &plan,
+            merge_id.as_deref(),
+            params.source_name,
+            params.bookmarks.clone(),
+        );
+        post_errors.extend(bm_result.errors);
+
+        // Post-op: manual bookmark action for remaining non-singular bookmarks.
+        if !bm_result.remaining.is_empty() {
+            let manual_errors = super::post_op_manual_bookmarks(
+                ctx,
+                &bm_result.remaining,
+                params.bookmark_action,
+                params.target_change_id,
+            );
+            post_errors.extend(manual_errors);
         }
-    }
 
-    // Determine if file removal should be prompted.
-    let pending_remove_path = if params.delete_files
-        && !params.source_path.as_os_str().is_empty()
-        && params.source_path.exists()
-    {
-        Some(params.source_path.to_path_buf())
-    } else {
-        None
-    };
+        // Bookmark policy has been applied above; discard only the former trivial
+        // prefix that is no longer pinned.
+        let mut cleanup_chains: Vec<&[String]> = Vec::new();
+        if !matches!(operation, Operation::Abandon) {
+            cleanup_chains.push(&src_hi.trivial_ids);
+        }
+        if matches!(
+            operation,
+            Operation::MergeClose | Operation::SquashClose | Operation::FastForwardTargetClose
+        ) {
+            cleanup_chains.push(&tgt_hi.trivial_ids);
+        }
+        for chain in cleanup_chains {
+            let ids: Vec<&str> = chain.iter().map(String::as_str).collect();
+            if let Err(e) = jj_utils::abandon_trivial_heads(ctx, &ids) {
+                post_errors.push(super::types::PostOperationError::from_anyhow(&e));
+            }
+        }
 
-    Ok(CloseTransferResult {
-        stale_warnings,
-        warnings,
-        post_errors,
-        resolved_operation: operation,
-        predicted_stale,
-        pending_remove_path,
-    })
+        Ok(CloseTransferResult {
+            stale_warnings,
+            warnings,
+            post_errors,
+            resolved_operation: operation,
+            predicted_stale,
+            pending_remove_path: pending_removal,
+            closes_current,
+        })
+    })();
+    let mut advisories = advisories;
+    advisories.extend(late_advisories.into_inner());
+    super::attach_git_export(ctx, super::attach_advisories(outcome, advisories))
 }

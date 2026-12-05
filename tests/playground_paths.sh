@@ -10,18 +10,23 @@
 set -euo pipefail
 export JI_LOG=1
 
-DIR="$(mktemp -d)"
-DIRECTIVE="$(mktemp)"
-STDERR_FILE="$(mktemp)"
-trap 'rm -rf "$DIR" "$DIRECTIVE" "$STDERR_FILE"' EXIT
+# Isolate jj before the first invocation: identity via JJ_USER/JJ_EMAIL, and a
+# throwaway HOME/XDG_CONFIG_HOME/JJ_CONFIG so this script cannot write into the
+# developer's real jj config store. See tests/playground-env.sh.
+# shellcheck source=tests/playground-env.sh
+. "$(dirname "$0")/playground-env.sh"
+playground_jail
+
+DIR="$(mktemp -d "${TMPDIR:-/tmp}/ji-playground-paths.XXXXXX")"
+DIRECTIVE="$(mktemp "${TMPDIR:-/tmp}/ji-directive.XXXXXX")"
+STDERR_FILE="$(mktemp "${TMPDIR:-/tmp}/ji-stderr.XXXXXX")"
+trap 'rm -rf "$DIR" "$DIRECTIVE" "$STDERR_FILE"; playground_jail_cleanup' EXIT
 
 REPO="$DIR/repo/eg"
 mkdir -p "$REPO"
 
 # --- init repo ---
 jj git init "$REPO"
-jj -R "$REPO" config set --repo user.name "Test"
-jj -R "$REPO" config set --repo user.email "test@test.com"
 
 # --- seed history ---
 cd "$REPO"
@@ -50,12 +55,12 @@ JI_DIRECTIVE_FILE="$DIRECTIVE" command ji new test/home --revision main -m "test
 if [ -d "$EXPECTED" ]; then
     echo "  PASS: {{ home }} expanded to $HOME"
     # Clean up
-    jj -R "$REPO" workspace forget test-home 2>/dev/null || true
+    jj --repository "$REPO" workspace forget test-home 2> /dev/null || true
     rm -rf "$EXPECTED"
-    rmdir "$HOME/ji-test-workspaces" 2>/dev/null || true
+    rmdir "$HOME/ji-test-workspaces" 2> /dev/null || true
 else
     echo "  FAIL: expected $EXPECTED"
-    find "$DIR" -type d -name "eg.*" 2>/dev/null || true
+    find "$DIR" -type d -name "eg.*" 2> /dev/null || true
     exit 1
 fi
 
@@ -78,11 +83,11 @@ JI_DIRECTIVE_FILE="$DIRECTIVE" command ji new test/pwp --revision main -m "test 
 
 if [ -d "$EXPECTED" ]; then
     echo "  PASS: {{ default_workspace_path }} expanded correctly"
-    jj -R "$REPO" workspace forget test-pwp 2>/dev/null || true
+    jj --repository "$REPO" workspace forget test-pwp 2> /dev/null || true
     rm -rf "$EXPECTED"
 else
     echo "  FAIL: expected $EXPECTED"
-    find "$DIR" -type d -name "eg.*" 2>/dev/null || true
+    find "$DIR" -type d -name "eg.*" 2> /dev/null || true
     exit 1
 fi
 
@@ -96,7 +101,7 @@ cat > .config/ji.toml << 'TOML'
 workspace-path = "../aaa/{{ bbb }}/workspaces/{{ repo }}.{{ bookmark }}"
 TOML
 
-JI_DIRECTIVE_FILE="$DIRECTIVE" command ji new test/unknown --revision main -m "test unknown" 2>"$STDERR_FILE" || true
+JI_DIRECTIVE_FILE="$DIRECTIVE" command ji new test/unknown --revision main -m "test unknown" 2> "$STDERR_FILE" || true
 STDERR_OUTPUT="$(cat "$STDERR_FILE")"
 
 if echo "$STDERR_OUTPUT" | grep -q "unknown template variable"; then
@@ -109,7 +114,7 @@ else
 fi
 
 # Clean up workspace if created
-jj -R "$REPO" workspace forget test-unknown 2>/dev/null || true
+jj --repository "$REPO" workspace forget test-unknown 2> /dev/null || true
 
 # ===================================================================
 # Test 4: {{home}} (malformed) triggers warning
@@ -121,7 +126,7 @@ cat > .config/ji.toml << 'TOML'
 workspace-path = "{{home}}/workspaces/{{ repo }}.{{ bookmark }}"
 TOML
 
-JI_DIRECTIVE_FILE="$DIRECTIVE" command ji new test/malformed --revision main -m "test malformed" 2>"$STDERR_FILE" || true
+JI_DIRECTIVE_FILE="$DIRECTIVE" command ji new test/malformed --revision main -m "test malformed" 2> "$STDERR_FILE" || true
 STDERR_OUTPUT="$(cat "$STDERR_FILE")"
 
 if echo "$STDERR_OUTPUT" | grep -q "malformed template variable"; then
@@ -134,7 +139,7 @@ else
 fi
 
 # Clean up workspace if created
-jj -R "$REPO" workspace forget test-malformed 2>/dev/null || true
+jj --repository "$REPO" workspace forget test-malformed 2> /dev/null || true
 
 echo ""
 echo "=== All tests passed ==="

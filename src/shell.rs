@@ -5,6 +5,8 @@ use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::workspace_link::{DirRecheck, RetainedDir};
+
 // =====================================================================
 // Wrapper / completion content
 // =====================================================================
@@ -21,19 +23,23 @@ const ZSH_WRAPPER: &str = r#"if command -v ji >/dev/null 2>&1; then
         fi
 
         local directive_file exit_code=0
-        directive_file="$(mktemp)"
+        directive_file="$(mktemp "${TMPDIR:-/tmp}/ji-directive.XXXXXX")" || return 1
 
-        JI_DIRECTIVE_FILE="$directive_file" command ji "$@" || exit_code=$?
+        # `always` runs even when a Ctrl-C aborts the block (zsh abandons the
+        # function when ji dies of SIGINT), and the interrupt still propagates.
+        {
+            JI_DIRECTIVE_FILE="$directive_file" command ji "$@" || exit_code=$?
 
-        if [[ -s "$directive_file" ]]; then
-            source "$directive_file"
-            local directive_status=$?
-            if [[ $exit_code -eq 0 ]]; then
-                exit_code=$directive_status
+            if [[ -s "$directive_file" ]]; then
+                source "$directive_file"
+                local directive_status=$?
+                if [[ $exit_code -eq 0 ]]; then
+                    exit_code=$directive_status
+                fi
             fi
-        fi
-
-        rm -f "$directive_file"
+        } always {
+            command rm -f -- "$directive_file"
+        }
         return "$exit_code"
     }
 fi
@@ -47,9 +53,14 @@ const BASH_WRAPPER: &str = r#"if command -v ji >/dev/null 2>&1; then
         fi
 
         local directive_file exit_code=0
-        directive_file="$(mktemp)"
+        directive_file="$(mktemp "${TMPDIR:-/tmp}/ji-directive.XXXXXX")" || return 1
 
-        JI_DIRECTIVE_FILE="$directive_file" command ji "$@" || exit_code=$?
+        # bash abandons a function whose foreground job dies of SIGINT (bash 5 at
+        # any Ctrl-C, bash 3.2 inside a loop), which would skip the cleanup
+        # below. In this subshell the INT ends in an ordinary exit 130 instead,
+        # so the function continues; the interrupt is re-raised once the file
+        # is gone, so the rest of the command line still stops.
+        ( trap 'exit 130' INT; JI_DIRECTIVE_FILE="$directive_file" command ji "$@"; exit ) || exit_code=$?
 
         if [[ -s "$directive_file" ]]; then
             source "$directive_file"
@@ -59,7 +70,10 @@ const BASH_WRAPPER: &str = r#"if command -v ji >/dev/null 2>&1; then
             fi
         fi
 
-        rm -f "$directive_file"
+        command rm -f -- "$directive_file"
+        if [[ $exit_code -eq 130 ]]; then
+            kill -INT "$$"
+        fi
         return "$exit_code"
     }
 fi
@@ -71,12 +85,23 @@ const FISH_WRAPPER: &str = r#"function ji --description 'ji workspace switcher (
         return $status
     end
 
-    set -l directive_file (mktemp)
+    set -l tmpdir /tmp
+    test -n "$TMPDIR"; and set tmpdir $TMPDIR
+    set -l directive_file (command mktemp "$tmpdir/ji-directive.XXXXXX"); or return 1
+    # An interactive Ctrl-C cancels this function before its own cleanup runs;
+    # fish_postexec fires once the command line ends, cancelled or not. The
+    # handler is named after this call's file, so a nested ji call (from a
+    # function the directive runs) neither replaces nor erases it.
+    set -l cleanup __ji_directive_cleanup_(string replace -ra '[^A-Za-z0-9_]' _ -- (path basename -- $directive_file))
+    function $cleanup --on-event fish_postexec --inherit-variable directive_file
+        command rm -f -- $directive_file
+        functions -e (status function)
+    end
 
     JI_DIRECTIVE_FILE=$directive_file command ji $argv
     set -l exit_code $status
 
-    if test -s $directive_file
+    if test -s "$directive_file"
         eval (string collect <$directive_file)
         set -l directive_status $status
         if test $exit_code -eq 0
@@ -84,7 +109,8 @@ const FISH_WRAPPER: &str = r#"function ji --description 'ji workspace switcher (
         end
     end
 
-    command rm -f $directive_file
+    command rm -f -- $directive_file
+    functions -e $cleanup
     return $exit_code
 end
 "#;
@@ -100,11 +126,11 @@ fn wrapper_script(shell: &str) -> Result<&'static str> {
     }
 }
 
-/// Raw clap_complete per-shell dynamic registration (no extra wrapping). The
+/// Raw `clap_complete` per-shell dynamic registration (no extra wrapping). The
 /// single source for both the sourced init form (`completion_script`) and the
 /// packaged form (`packaged_completion`). Deterministic, so install/status
 /// drift detection still recomputes an equal body. Not the static
-/// `clap_complete::generate` form — that cannot carry the dynamic
+/// `clap_complete::generate` form, which cannot carry the dynamic
 /// `ArgValueCompleter` candidates.
 fn raw_registration(shell: &str) -> Result<String> {
     use clap_complete::env::{Bash, EnvCompleter, Fish, Zsh};
@@ -133,8 +159,21 @@ fn completion_script(shell: &str) -> Result<String> {
             "if (( ${{+functions[compdef]}} )); then\n{script}\nfi\n"
         )),
         // The fish wrapper has no outer `command -v ji` guard (unlike the zsh/
-        // bash rc sourcing), so guard the fish registration itself.
-        "fish" => Ok(format!("if command -q ji\n{script}\nend\n")),
+        // bash rc sourcing), so guard the fish registration itself, indented
+        // as `fish_indent` lays out a block body.
+        "fish" => {
+            let body: String = script
+                .lines()
+                .map(|line| {
+                    if line.is_empty() {
+                        "\n".to_owned()
+                    } else {
+                        format!("    {line}\n")
+                    }
+                })
+                .collect();
+            Ok(format!("if command -q ji\n{body}end\n"))
+        }
         _ => Ok(script),
     }
 }
@@ -184,7 +223,7 @@ pub fn print_init(shell: &str) -> Result<()> {
 //
 // `$SHELL` is the *login* shell, not the shell the user is actively running.
 // We instead walk up the process tree (via libproc) and stop at the nearest
-// ancestor that is a recognized shell — that is the shell that invoked `ji`.
+// ancestor that is a recognized shell; that is the shell that invoked `ji`.
 // `$SHELL` is consulted only as a fallback, and only when no shell is found.
 // =====================================================================
 
@@ -226,7 +265,7 @@ const UNSUPPORTED_SHELLS: &[&str] = &[
     "murex",
 ];
 
-/// Bound on the process-tree walk — guards against cycles / pathological trees.
+/// Bound on the process-tree walk; guards against cycles / pathological trees.
 const MAX_WALK_DEPTH: usize = 24;
 
 /// Classification of a process executable's basename.
@@ -236,7 +275,7 @@ enum Class {
     Supported(String),
     /// A recognized shell `ji` does not support.
     Unsupported(String),
-    /// Not a recognized shell — keep walking up the process tree.
+    /// Not a recognized shell; keep walking up the process tree.
     NotAShell,
 }
 
@@ -290,7 +329,7 @@ fn resolve_in_tree(
             match classify(&base) {
                 Class::Supported(s) => return (Detection::Supported(s), Some(path)),
                 Class::Unsupported(s) => return (Detection::Unsupported(s), Some(path)),
-                // Not a shell (sudo/env/make/login/…) — keep walking.
+                // Not a shell (sudo/env/make/login/…): keep walking.
                 Class::NotAShell => {}
             }
         }
@@ -301,7 +340,7 @@ fn resolve_in_tree(
 
 /// The full fallback contract, pure over the injected raw `$SHELL` value so it
 /// (including basename normalization) is unit-testable without the environment.
-/// `$SHELL` is consulted **only** when no shell was found in the process tree.
+/// `$SHELL` is consulted only when no shell was found in the process tree.
 fn decide(active: Detection, env_shell_raw: Option<&str>) -> Result<String> {
     match active {
         Detection::Supported(s) => Ok(s),
@@ -335,7 +374,7 @@ fn live_parent(pid: i32) -> Option<i32> {
 }
 
 /// `name_of` over the live process tree: the full executable path, or `None`
-/// if it can't be resolved (e.g. the process exited) — the walk then skips it.
+/// if it can't be resolved (e.g. the process exited); the walk then skips it.
 fn live_exe_path(pid: i32) -> Option<String> {
     pidpath(pid).ok()
 }
@@ -356,7 +395,7 @@ pub fn detect_shell() -> Result<String> {
 // (the wrapper exports `JI_DIRECTIVE_FILE` and sources what we write). When the
 // wrapper is not active we can't cd, so instead of crashing we diagnose why and
 // print a terse, reason-specific note. Diagnosis (process-tree walk + filesystem
-// probes) runs only on the cd-unavailable path — never on the wrapped happy path.
+// probes) runs only on the cd-unavailable path, never on the wrapped happy path.
 // =====================================================================
 
 /// Why `ji` could not change the parent shell's directory.
@@ -395,7 +434,7 @@ impl std::fmt::Display for CdNotApplied {
 }
 impl std::error::Error for CdNotApplied {}
 
-/// True when `e` is the [`CdNotApplied`] marker — used by `main` to exit non-zero
+/// True when `e` is the [`CdNotApplied`] marker. Used by `main` to exit non-zero
 /// quietly (the human-readable note was already printed to stderr).
 pub fn is_cd_not_applied(e: &anyhow::Error) -> bool {
     e.downcast_ref::<CdNotApplied>().is_some()
@@ -409,7 +448,7 @@ fn sq(path: &Path) -> String {
 
 /// Write a `cd` directive for the parent-shell wrapper, or diagnose why we can't.
 /// `Err` is reserved for a genuine directive-file write failure (wrapper active
-/// but the write fails) — distinct from `Unavailable` (wrapper not active).
+/// but the write fails), distinct from `Unavailable` (wrapper not active).
 fn request_cd(path: &Path) -> Result<CdRequest> {
     match std::env::var("JI_DIRECTIVE_FILE") {
         Ok(f) if !f.is_empty() => {
@@ -616,7 +655,7 @@ fn should_offer(action: &StatusAction, reason: &CdUnavailable, tty: bool, declin
 
 /// Best-effort inline install offer. Returns Ok(true) if it handled output (so the
 /// caller can stay silent), Ok(false) to fall back to the plain cd note. Never errors
-/// out of the cd path — all problems are printed inside.
+/// out of the cd path; all problems are printed inside.
 fn try_offer_install(reason: &CdUnavailable) -> Result<bool> {
     use std::io::IsTerminal;
     if !matches!(reason, CdUnavailable::NotInstalled) {
@@ -776,31 +815,90 @@ pub fn apply_followup_cd(path: &Path) -> Result<()> {
     perform_cd(decide_cd(&request_cd(path)?, Policy::Followup), path)
 }
 
+/// Why a post-close `cd` was refused, naming whichever operand failed.
+fn close_cd_refusal(
+    safety: &Result<DirRecheck>,
+    origin: &Result<DirRecheck>,
+    safety_path: &Path,
+) -> String {
+    match safety {
+        Ok(DirRecheck::Same) => {}
+        Ok(DirRecheck::Missing) => {
+            return format!("{} no longer exists", sq(safety_path));
+        }
+        Ok(DirRecheck::Replaced) => {
+            return format!(
+                "{} is no longer the directory ji verified before closing",
+                sq(safety_path)
+            );
+        }
+        Err(e) => return format!("could not re-check {}: {e:#}", sq(safety_path)),
+    }
+    match origin {
+        Ok(DirRecheck::Replaced) => {
+            "the directory ji was launched from was replaced, so whether this shell is still \
+             standing in it cannot be established"
+                .to_string()
+        }
+        Err(e) => format!("could not re-check the directory ji was launched from: {e:#}"),
+        Ok(DirRecheck::Same | DirRecheck::Missing) => unreachable!("not a refusal"),
+    }
+}
+
 /// (3) Post-close cd: the user's workspace was closed; land them at `safety`
 /// (repo root). `origin` is the actual launch cwd (may be a subdirectory), so
-/// rescue is keyed to whether `origin` itself still exists. `origin` is probed
-/// only when the cd didn't happen — no filesystem cost on the wrapped happy path.
-pub fn apply_close_cd(origin: &Path, safety: &Path) -> Result<()> {
-    match request_cd(safety) {
-        Ok(CdRequest::Directed) => Ok(()),
-        Ok(CdRequest::Unavailable(r)) => {
-            // `try_exists()` not `exists()`: the latter reports false on a metadata
-            // error; treat Err as "still here" (benign) so we never falsely shout.
-            let origin_exists = origin.try_exists().unwrap_or(true);
-            perform_cd(
-                decide_cd(&CdRequest::Unavailable(r), Policy::Close { origin_exists }),
-                safety,
-            )
+/// rescue is keyed to whether `origin` itself still exists.
+///
+/// Both operands are retained directories established before close mutated
+/// anything: `origin` captured from the launch cwd, `safety` taken from the
+/// anchored context. Both are re-resolved here, before `request_cd` writes the
+/// directive; a refusal after that would already have moved the shell.
+///
+/// `safety` gates the directive outright: it is where the shell is being
+/// sent, and a directory that replaced the verified one must not receive it.
+/// `origin` only chooses the message (rescue or hint), but `Replaced` there is
+/// a state ji cannot account for: the shell's cwd is an inode, so a changed
+/// pathname says nothing about where the shell stands. It refuses rather than
+/// guessing. A refusal still prints the manual escape.
+///
+/// The identity checks are unconditional: a check that runs only when the cd
+/// failed cannot gate the cd. Four `stat`s are negligible next to the jj
+/// subprocesses close has just run.
+pub fn apply_close_cd(origin: &RetainedDir, safety: &RetainedDir) -> Result<()> {
+    let safety_path = safety.operational_path();
+    let safety_state = safety.recheck();
+    let origin_state = origin.recheck();
+    let origin_exists = match (&safety_state, &origin_state) {
+        (Ok(DirRecheck::Same), Ok(DirRecheck::Same)) => true,
+        (Ok(DirRecheck::Same), Ok(DirRecheck::Missing)) => false,
+        _ => {
+            eprintln!(
+                "(ji)::cd refusing to move this shell — run: cd {}",
+                sq(safety_path)
+            );
+            eprintln!(
+                "(ji)::cd {}",
+                close_cd_refusal(&safety_state, &origin_state, safety_path)
+            );
+            return Err(CdNotApplied.into());
         }
+    };
+
+    match request_cd(safety_path) {
+        Ok(CdRequest::Directed) => Ok(()),
+        Ok(CdRequest::Unavailable(r)) => perform_cd(
+            decide_cd(&CdRequest::Unavailable(r), Policy::Close { origin_exists }),
+            safety_path,
+        ),
         Err(e) => {
             // Rescue guarantee: if the cwd is gone and the directive write failed, still
-            // lead with the loud escape — never a bare anyhow dump.
-            if origin.try_exists().unwrap_or(true) {
+            // lead with the loud escape, never a bare anyhow dump.
+            if origin_exists {
                 Err(e)
             } else {
                 eprintln!(
                     "(ji)::cd current directory was removed — run: cd {}",
-                    sq(safety)
+                    sq(safety_path)
                 );
                 eprintln!("(ji)::cd (could not write cd directive: {e})");
                 Err(CdNotApplied.into())
@@ -945,7 +1043,7 @@ fn strip_inline_comment(s: &str) -> &str {
 fn detect_bypass_alias(line: &str) -> Option<(String, String)> {
     let line = strip_inline_comment(line.trim_start());
     let rest = line.strip_prefix("alias")?;
-    if !rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
     let mut rest = rest.trim_start();
@@ -1038,7 +1136,7 @@ fn is_var_assignment(tok: &str) -> bool {
 }
 
 /// Heuristic detector for "this line installs ji shell integration". Used only
-/// to refuse on cross-file hits. Conservative — requires the line to start with
+/// to refuse on cross-file hits. Conservative: requires the line to start with
 /// one of a small set of invocation tokens, ruling out comments, aliases, echo
 /// statements, etc.
 fn is_legacy_line(line: &str) -> bool {
@@ -1088,9 +1186,8 @@ fn extract_source_args(env: &ShellEnv, base_dir: &Path, line: &str) -> Vec<Sourc
     let work = strip_if_then(work);
     let work = strip_logical_guard(work);
 
-    let arg = match extract_source_directive_arg(work.trim_start()) {
-        Some(a) => a,
-        None => return Vec::new(),
+    let Some(arg) = extract_source_directive_arg(work.trim_start()) else {
+        return Vec::new();
     };
 
     vec![match resolve_path(env, base_dir, &arg) {
@@ -1100,13 +1197,11 @@ fn extract_source_args(env: &ShellEnv, base_dir: &Path, line: &str) -> Vec<Sourc
 }
 
 fn strip_if_then(line: &str) -> &str {
-    let rest = match line.strip_prefix("if ") {
-        Some(r) => r,
-        None => return line,
+    let Some(rest) = line.strip_prefix("if ") else {
+        return line;
     };
-    let (_, body) = match rest.split_once(';') {
-        Some(p) => p,
-        None => return line,
+    let Some((_, body)) = rest.split_once(';') else {
+        return line;
     };
     let body = body.trim_start();
     let body = body
@@ -1153,11 +1248,11 @@ fn extract_source_directive_arg(s: &str) -> Option<String> {
     let arg = match rest.chars().next()? {
         '"' => {
             let end = rest[1..].find('"')?;
-            rest[1..1 + end].to_string()
+            rest[1..][..end].to_string()
         }
         '\'' => {
             let end = rest[1..].find('\'')?;
-            rest[1..1 + end].to_string()
+            rest[1..][..end].to_string()
         }
         _ => rest
             .split_whitespace()
@@ -1300,9 +1395,8 @@ fn lookup_var(env: &ShellEnv, raw: &str) -> Option<String> {
 
 fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
     let s = pattern.to_string_lossy().into_owned();
-    let star_idx = match s.find('*') {
-        Some(i) => i,
-        None => return vec![pattern.to_path_buf()],
+    let Some(star_idx) = s.find('*') else {
+        return vec![pattern.to_path_buf()];
     };
     let dir_end = s[..star_idx].rfind('/').unwrap_or(0);
     let dir = if dir_end == 0 {
@@ -1317,14 +1411,12 @@ fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
     let segment = &s[dir_end + 1..seg_end];
     let trailing = &s[seg_end..];
 
-    let (prefix, suffix) = match segment.split_once('*') {
-        Some(p) => p,
-        None => return Vec::new(),
+    let Some((prefix, suffix)) = segment.split_once('*') else {
+        return Vec::new();
     };
 
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -1808,7 +1900,7 @@ fn fish_completions_path(env: &ShellEnv) -> PathBuf {
 }
 
 /// Any file at this path would be auto-sourced by fish at shell start and
-/// would define `ji` before our lazy `functions/ji.fish` ever loads —
+/// would define `ji` before our lazy `functions/ji.fish` ever loads,
 /// silently shadowing us. Treated as a hard conflict at install time.
 fn fish_shadow_path(env: &ShellEnv) -> PathBuf {
     env.xdg_config_home.join("fish/conf.d/ji.fish")
@@ -1824,7 +1916,7 @@ fn fish_shadow_path(env: &ShellEnv) -> PathBuf {
 // user file instead of writing another; otherwise it writes the user file.
 // =====================================================================
 
-/// Whether `contents` is ji's *dynamic* clap_complete registration — as opposed
+/// Whether `contents` is ji's *dynamic* `clap_complete` registration, as opposed
 /// to the pre-0.1.4 static `generate` output or an unrelated file. Requires the
 /// exact callback signature ji emits via `write_registration("COMPLETE", …)`
 /// (see [`raw_registration`]): the `COMPLETE=fish ji` env-completer invocation
@@ -1853,7 +1945,7 @@ struct FishCompletionScan {
     /// registration (a reachable vendor completion).
     vendor_provider: Option<PathBuf>,
     /// The first non-user `ji.fish` in path order, iff it is not dynamic
-    /// (static / foreign / unreadable) — it shadows anything later.
+    /// (static / foreign / unreadable); it shadows anything later.
     blocking_non_user: Option<PathBuf>,
     /// The user dir has a `ji.fish` before a reachable dynamic vendor provider.
     user_shadows_vendor: bool,
@@ -1869,7 +1961,7 @@ struct FishCompletionState {
 
 /// Canonicalize-tolerant directory identity: canonicalize a path that exists,
 /// else compare its lexically-normalized absolute form (a fresh cargo install
-/// may not have created `~/.config/fish/completions` yet — a failed
+/// may not have created `~/.config/fish/completions` yet, and a failed
 /// `canonicalize` must not drop the user dir's position).
 fn norm_dir(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| {
@@ -1963,7 +2055,7 @@ fn fish_probe_seq() -> u64 {
 
 /// Query fish for its ordered `$fish_complete_path`. `None` on any failure
 /// (fish missing / spawn error / nonzero exit / timeout / missing success
-/// sentinel); `Some(dirs)` — possibly empty — on success. A per-call nonce on
+/// sentinel); `Some(dirs)`, possibly empty, on success. A per-call nonce on
 /// the success sentinel makes an empty-but-successful result distinguishable
 /// from a failed or noisy `config.fish`. Bounded timeout with child-kill and a
 /// stdout-drain reader thread, mirroring `run_jj_bootstrap_timeout`
@@ -1992,11 +2084,18 @@ fn fish_complete_path_live() -> Option<Vec<PathBuf>> {
 
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("ji-fish-probe-stdout".to_string())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    let Ok(reader) = spawned else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
 
     let deadline = start + timeout;
     let status = loop {
@@ -2170,9 +2269,9 @@ struct PlannedRemoval {
 /// health (`installed_ok`) is deterministic without re-probing fish.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FishCompletionMode {
-    /// No reachable dynamic vendor — ji wrote the user-dir completion.
+    /// No reachable dynamic vendor; ji wrote the user-dir completion.
     UserFile,
-    /// A dynamic vendor provides completions — ji relies on it (and removed a
+    /// A dynamic vendor provides completions; ji relies on it (and removed a
     /// redundant/stale user-dir file if present).
     Vendor { provider: PathBuf },
 }
@@ -2281,7 +2380,7 @@ fn probe_shells(env: &ShellEnv) -> ShellProbe {
 }
 
 /// Post-apply "files are canonical" health, derived deterministically from the
-/// plan (no fish re-probe — a transient probe timeout must not misclassify a
+/// plan (no fish re-probe: a transient probe timeout must not misclassify a
 /// healthy vendor install as failed).
 fn installed_ok(env: &ShellEnv, plan: &ShellInstallPlan) -> bool {
     match plan.shell.as_str() {
@@ -2340,7 +2439,7 @@ struct MultiOutcome {
 }
 
 fn skipped_strings(skipped: &[&str]) -> Vec<String> {
-    skipped.iter().map(|s| s.to_string()).collect()
+    skipped.iter().map(ToString::to_string).collect()
 }
 
 fn multi_install(
@@ -2369,7 +2468,7 @@ fn multi_install(
         }
     }
 
-    let any_changed = plans.iter().any(|p| p.changed());
+    let any_changed = plans.iter().any(ShellInstallPlan::changed);
 
     if opts.dry_run {
         for p in &plans {
@@ -2530,7 +2629,7 @@ fn parse_confirm(s: &str) -> Confirm {
 }
 
 /// Drives the confirm loop over injected IO (so it's unit-testable). `read_line`
-/// returns `None` on EOF. Only called when interactive — no TTY check here.
+/// returns `None` on EOF. Only called when interactive; no TTY check here.
 fn confirm_core(
     mut read_line: impl FnMut() -> std::io::Result<Option<String>>,
     mut prompt: impl FnMut() -> std::io::Result<()>,
@@ -2920,7 +3019,7 @@ fn plan_install_fish(
             );
         }
         // Exotic: a non-ji `ji.fish` earlier in the path would shadow the file we
-        // write, so warn (still write it — harmless).
+        // write, so warn (still write it; harmless).
         if scan.blocking_precedes_user
             && let Some(blocker) = &scan.blocking_non_user
         {
@@ -3140,7 +3239,7 @@ fn detect_active_report() -> ActiveReport {
 }
 
 /// Which shell's integration `status` should inspect. `$SHELL` is only a
-/// candidate when the tree walk found no shell at all — mirroring the
+/// candidate when the tree walk found no shell at all, mirroring the
 /// detection rule so we never inspect `$SHELL` after seeing a real shell.
 /// Pure over [`ActiveReport`] so it is unit-testable.
 #[derive(Debug, PartialEq, Eq)]
@@ -3152,7 +3251,7 @@ enum StatusAction {
 fn status_action(r: &ActiveReport) -> StatusAction {
     match &r.detected {
         Detection::Supported(s) => StatusAction::Inspect(s.clone()),
-        // A shell was identified but isn't supported — report it, don't fall back to $SHELL.
+        // A shell was identified but isn't supported: report it, don't fall back to $SHELL.
         Detection::Unsupported(_) => StatusAction::ReportOnly,
         Detection::Unknown => {
             match r
@@ -3187,7 +3286,7 @@ fn print_active_report(r: &ActiveReport, w: &mut dyn std::io::Write) {
     );
 }
 
-/// Report shell-integration state. The detection step is **non-fatal**: an
+/// Report shell-integration state. The detection step is non-fatal: an
 /// unsupported/unknown active shell is reported, not an error (only the
 /// mutating commands error on that). Genuine I/O errors from the underlying
 /// inspectors still propagate. Output goes through an injected writer so tests
@@ -3493,9 +3592,8 @@ fn rc_stanza_status(rc: &Path, stanza: &str) -> TriState {
     if !rc.is_file() {
         return TriState::Absent;
     }
-    let contents = match std::fs::read_to_string(rc) {
-        Ok(s) => s,
-        Err(_) => return TriState::Unreadable,
+    let Ok(contents) = std::fs::read_to_string(rc) else {
+        return TriState::Unreadable;
     };
     let mut tmp = Vec::new();
     let ranges = find_marker_blocks(rc, &contents, &mut tmp, None);
@@ -3886,6 +3984,7 @@ mod detection_tests {
 #[cfg(test)]
 mod cd_tests {
     use super::*;
+    use std::fmt::Write as _;
     use tempfile::TempDir;
 
     fn env_for(tmp: &TempDir) -> ShellEnv {
@@ -4130,6 +4229,75 @@ mod cd_tests {
         ));
     }
 
+    // ---- apply_close_cd identity gate ----
+
+    // Both refusal arms return before `request_cd`, which reads
+    // `JI_DIRECTIVE_FILE` and writes the directive, so these tests exercise the
+    // whole guard without touching the environment. That environment is shared
+    // by `cargo test`'s parallel threads and set for a developer running under
+    // the `ji` wrapper. The accepting arms are covered end-to-end in
+    // `tests/cd_behavior.rs`.
+    fn replace_dir(path: &Path) {
+        std::fs::remove_dir_all(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+    }
+
+    #[test]
+    fn close_cd_refuses_a_replaced_destination() {
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("ws").join("subdir");
+        let safety = tmp.path().join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir(&safety).unwrap();
+        let retained_origin = RetainedDir::capture(&origin).unwrap();
+        let retained_safety = RetainedDir::capture(&safety).unwrap();
+
+        // The destination is where the shell is being sent.
+        replace_dir(&safety);
+        let err = apply_close_cd(&retained_origin, &retained_safety)
+            .expect_err("a replaced destination must refuse");
+        assert!(is_cd_not_applied(&err));
+    }
+
+    #[test]
+    fn close_cd_refuses_a_replaced_launch_directory() {
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("ws").join("subdir");
+        let safety = tmp.path().join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir(&safety).unwrap();
+        let retained_origin = RetainedDir::capture(&origin).unwrap();
+        let retained_safety = RetainedDir::capture(&safety).unwrap();
+
+        // A shell's cwd is an inode, so a launch directory that now resolves to
+        // a different object says nothing about where this shell stands.
+        replace_dir(&origin);
+        let err = apply_close_cd(&retained_origin, &retained_safety)
+            .expect_err("a replaced launch directory must refuse");
+        assert!(is_cd_not_applied(&err));
+    }
+
+    #[test]
+    fn close_cd_refusal_names_the_operand_that_failed() {
+        let safety = Path::new("/repo");
+        assert!(
+            close_cd_refusal(&Ok(DirRecheck::Replaced), &Ok(DirRecheck::Same), safety)
+                .contains("no longer the directory ji verified"),
+        );
+        assert!(
+            close_cd_refusal(&Ok(DirRecheck::Missing), &Ok(DirRecheck::Same), safety)
+                .contains("no longer exists"),
+        );
+        // The destination is reported first when both failed: it is the operand
+        // that decides where the shell would have gone.
+        let both = close_cd_refusal(&Ok(DirRecheck::Missing), &Ok(DirRecheck::Replaced), safety);
+        assert!(both.contains("no longer exists"), "{both}");
+        assert!(
+            close_cd_refusal(&Ok(DirRecheck::Same), &Ok(DirRecheck::Replaced), safety)
+                .contains("launched from was replaced"),
+        );
+    }
+
     // ---- rc_stanza_status comparator + formatting ----
 
     #[test]
@@ -4235,7 +4403,7 @@ mod cd_tests {
         // A second primary marker block ⇒ not an exact single canonical install.
         let rc = env.home.join(".zshrc");
         let mut contents = std::fs::read_to_string(&rc).unwrap();
-        contents.push_str(&format!("\n{MARKER_BEGIN}\nsource /dup\n{MARKER_END}\n"));
+        let _ = write!(contents, "\n{MARKER_BEGIN}\nsource /dup\n{MARKER_END}\n");
         std::fs::write(&rc, contents).unwrap();
         assert_eq!(wrapper_state(&env, "zsh"), WrapperState::Drift);
     }
@@ -4377,7 +4545,7 @@ mod fish_completion_tests {
         )
         .unwrap();
         write_file(&vendor.join("ji.fish"), &dynamic_body());
-        // Skip if the sandbox ignores perms (e.g. running as root) — the file
+        // Skip if the sandbox ignores perms (e.g. running as root); the file
         // would then read as dynamic and the "unreadable" premise wouldn't hold.
         if std::fs::read_to_string(block_dir.join("ji.fish")).is_ok() {
             return;

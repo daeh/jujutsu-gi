@@ -4,8 +4,17 @@
 set -euo pipefail
 export JI_LOG=1
 
-DIR="$(mktemp -d)"
-DIRECTIVE="$(mktemp)"
+# Isolate jj before the first invocation: identity via JJ_USER/JJ_EMAIL, and a
+# throwaway HOME/XDG_CONFIG_HOME/JJ_CONFIG so this script cannot write into the
+# developer's real jj config store. See tests/playground-env.sh.
+# shellcheck source=tests/playground-env.sh
+. "$(dirname "$0")/playground-env.sh"
+playground_jail
+
+DIR="$(mktemp -d "${TMPDIR:-/tmp}/ji-interactive.XXXXXX")"
+DIRECTIVE="$(mktemp "${TMPDIR:-/tmp}/ji-directive.XXXXXX")"
+# The jail deliberately outlives this script: the repo below is handed back
+# for manual use and was built under the jail's XDG_CONFIG_HOME.
 trap 'rm -f "$DIRECTIVE"' EXIT
 
 REPO="$DIR/repo/eg"
@@ -13,8 +22,6 @@ mkdir -p "$REPO"
 
 # --- init repo ---
 jj git init "$REPO"
-jj -R "$REPO" config set --repo user.name "Test"
-jj -R "$REPO" config set --repo user.email "test@test.com"
 
 # --- build some history on default ---
 cd "$REPO"
@@ -100,3 +107,4 @@ echo "  repo:       $REPO"
 echo "  workspaces: $DIR/workspaces/"
 echo ""
 echo "  cd $REPO && ji"
+playground_jail_handoff_hint

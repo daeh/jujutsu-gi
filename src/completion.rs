@@ -1,9 +1,9 @@
 //! Dynamic shell-completion providers for `ji`.
 //!
-//! Driven by clap_complete's `unstable-dynamic` engine: at completion time the
+//! Driven by `clap_complete`'s `unstable-dynamic` engine: at completion time the
 //! binary runs `CompleteEnv::try_complete` (see `main`), which invokes these
 //! completers. Each reads live jj state through one non-mutating,
-//! bounded-timeout subprocess and is fail-soft — any error yields no
+//! bounded-timeout subprocess and is fail-soft: any error yields no
 //! candidates, never an error at the prompt.
 
 use std::ffi::OsStr;
@@ -23,7 +23,7 @@ use crate::text_utils::relative_time_short;
 static SHELL: OnceLock<Option<String>> = OnceLock::new();
 
 /// Record the active completion shell. Call once, in `main`, before
-/// `try_complete`. Idempotent — later calls are ignored.
+/// `try_complete`. Idempotent: later calls are ignored.
 pub fn capture_shell(raw: Option<String>) {
     let normalized = raw.map(|s| {
         Path::new(&s).file_stem().map_or_else(
@@ -50,30 +50,6 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Name of the workspace whose root is the longest canonicalized prefix of the
-/// canonicalized cwd — the "current" workspace. Canonicalizing both sides (and
-/// using `Path::starts_with`, not string prefixing) avoids macOS `/var` vs
-/// `/private/var` alias mismatches.
-fn current_workspace_name(workspaces: &[CompletionWorkspace]) -> Option<String> {
-    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
-    let mut best: Option<(usize, &str)> = None;
-    for ws in workspaces {
-        let Some(root) = ws.root.as_deref() else {
-            continue;
-        };
-        let Ok(root) = root.canonicalize() else {
-            continue;
-        };
-        if cwd.starts_with(&root) {
-            let depth = root.components().count();
-            if best.is_none_or(|(d, _)| depth > d) {
-                best = Some((depth, &ws.name));
-            }
-        }
-    }
-    best.map(|(_, name)| name.to_string())
-}
-
 /// Annotated workspace candidates: each workspace name with help
 /// `(<reltime>)[<sym>]`, where `<sym>` is `*` (current) or `x` (orphaned), and
 /// the brackets are omitted when neither applies. Sorted non-orphaned first,
@@ -87,23 +63,19 @@ fn workspace_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let Ok(workspaces) = jujutsu::completion_workspaces() else {
         return Vec::new(); // fail-soft
     };
-    let current_name = current_workspace_name(&workspaces);
-    render_workspace_candidates(
-        workspaces,
-        current_name.as_deref(),
-        now_secs(),
-        is_bash(),
-        &token,
-    )
+    render_workspace_candidates(workspaces, now_secs(), is_bash(), &token)
 }
 
 /// Classify (current / orphaned), sort (non-orphaned first, then most-recently-
 /// touched, then name), bash-only prefix-filter, and format each workspace as a
 /// candidate with `(<reltime>)[<sym>]` help and engine `display_order`. Split
-/// from the jj fetch + cwd lookup so the pure logic is unit-testable.
+/// from the jj fetch so the pure logic is unit-testable.
+///
+/// "Current" is jj's answer, not a path comparison. The current workspace is
+/// never orphaned: jj loaded it from cwd, so it is usable even when its
+/// recorded root no longer exists (the directory was moved).
 fn render_workspace_candidates(
     workspaces: Vec<CompletionWorkspace>,
-    current_name: Option<&str>,
     now: i64,
     bash: bool,
     token: &str,
@@ -112,8 +84,8 @@ fn render_workspace_candidates(
     let mut rows: Vec<(CompletionWorkspace, bool, bool)> = workspaces
         .into_iter()
         .map(|ws| {
-            let is_current = current_name == Some(ws.name.as_str());
-            let is_orphaned = ws.root.as_deref().is_none_or(|root| !root.exists());
+            let is_current = ws.is_current;
+            let is_orphaned = !is_current && ws.root.as_deref().is_none_or(|root| !root.exists());
             (ws, is_current, is_orphaned)
         })
         .collect();
@@ -147,7 +119,7 @@ fn render_workspace_candidates(
 }
 
 /// Existing local bookmark names, annotated with `(<reltime>)`, for
-/// `ji new <bookmark>` (novel names remain free-form). No `*`/`x` — those are
+/// `ji new <bookmark>` (novel names remain free-form). No `*`/`x`; those are
 /// workspace states.
 fn new_bookmark_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
@@ -195,17 +167,25 @@ mod tests {
             name: name.to_string(),
             root: root.map(PathBuf::from),
             last_touched: last,
+            is_current: false,
         }
     }
 
-    /// Render to (value, help, display_order) triples for assertions.
+    /// Render to (value, help, `display_order`) triples for assertions.
     fn render(
         wss: Vec<CompletionWorkspace>,
         current: Option<&str>,
         bash: bool,
         token: &str,
     ) -> Vec<(String, String, Option<usize>)> {
-        render_workspace_candidates(wss, current, 1_000_000, bash, token)
+        let wss = wss
+            .into_iter()
+            .map(|mut ws| {
+                ws.is_current = current == Some(ws.name.as_str());
+                ws
+            })
+            .collect();
+        render_workspace_candidates(wss, 1_000_000, bash, token)
             .into_iter()
             .map(|c| {
                 (
@@ -255,5 +235,22 @@ mod tests {
         assert_eq!(bash, ["main", "maint"]);
         // zsh/fish receive all candidates (they do their own matching).
         assert_eq!(render(make(), None, false, "mai").len(), 3);
+    }
+
+    /// A moved current workspace has no existing recorded root, but jj loaded
+    /// it, so it is current and sorts with the usable ones, not the orphans.
+    #[test]
+    fn a_current_workspace_is_never_orphaned() {
+        let now = 1_000_000;
+        let wss = vec![
+            ws("gone", None, Some(now - 10)),
+            ws("moved", Some("/nonexistent/ji-moved"), Some(now - 86_400)),
+            ws("alpha", Some("/"), Some(now - 3600)),
+        ];
+        let out = render(wss, Some("moved"), false, "");
+        let names: Vec<&str> = out.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["alpha", "moved", "gone"]);
+        assert_eq!(out[1].1, "(1d)[*]");
+        assert_eq!(out[2].1, "(now)[x]");
     }
 }

@@ -20,7 +20,7 @@ impl DiagramInfo {
         let max_y = inner.y + inner.height;
         let mut info_y = y_start;
 
-        // Diagram — one line per row, no wrapping.
+        // Diagram: one line per row, no wrapping.
         for line in self.diagram.lines() {
             if info_y >= max_y {
                 break;
@@ -35,7 +35,7 @@ impl DiagramInfo {
         // Gap before note.
         info_y += 1;
 
-        // Note — with dynamic line wrapping.
+        // Note, with dynamic line wrapping.
         let note_h = max_y.saturating_sub(info_y);
         if note_h > 0 {
             let note_w = inner.width.saturating_sub(2);
@@ -50,9 +50,9 @@ impl DiagramInfo {
 
 pub(crate) enum Diagram {
     Merge,
-    MergeSquash,
+    Squash,
     MergeClose,
-    MergeSquashClose,
+    SquashClose,
     FastForward,
     FastForwardTargetClose,
     Rebase,
@@ -63,7 +63,7 @@ pub(crate) enum Diagram {
 impl Diagram {
     pub(crate) fn info(&self) -> DiagramInfo {
         match self {
-            Diagram::Merge => DiagramInfo {
+            Self::Merge => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -75,7 +75,7 @@ s@:      X \u{2192} Y \u{2192} Z \u{2197}   \u{2198} Ns
                          @",
                 note: "merge (chiasma merge)",
             },
-            Diagram::MergeSquash => DiagramInfo {
+            Self::Squash => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -85,9 +85,9 @@ t@:  A \u{2192} B \u{2192} C \u{2198}   \u{2197} Nt
        \u{2198}         M
 s@:      X* ---\u{2197} \u{21B3} Ns
                    @",
-                note: "squash merge",
+                note: "squash",
             },
-            Diagram::MergeClose => DiagramInfo {
+            Self::MergeClose => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -97,7 +97,7 @@ t@:  A \u{2192} B \u{2192} C  \u{2192}  M
      \u{21B3} X \u{2192} Y \u{2192} Z \u{2197}",
                 note: "merge into target, close source",
             },
-            Diagram::MergeSquashClose => DiagramInfo {
+            Self::SquashClose => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -105,9 +105,9 @@ t@:  A \u{2192} B \u{2192} C  \u{2192}  M
                  @
 t@:  A \u{2192} B \u{2192} C \u{2192} M
      \u{21B3} X* -----\u{2197}",
-                note: "squash merge into target, close source",
+                note: "squash into target, close source",
             },
-            Diagram::FastForward => DiagramInfo {
+            Self::FastForward => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -118,7 +118,7 @@ s@:              \u{21B3} Ns
                    @",
                 note: "fast-forward (linearized merge)",
             },
-            Diagram::FastForwardTargetClose => DiagramInfo {
+            Self::FastForwardTargetClose => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -127,7 +127,7 @@ s@:              \u{21B3} Ns
 t@:  A \u{2192} X \u{2192} Y \u{2192} Z",
                 note: "fast-forward target to source, close source",
             },
-            Diagram::Rebase => DiagramInfo {
+            Self::Rebase => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -138,7 +138,7 @@ s@:          \u{21B3} X' \u{2192} Y' \u{2192} Z'
                          @",
                 note: "rebase source onto target; linear history (t@N, s@Z')",
             },
-            Diagram::Detach => DiagramInfo {
+            Self::Detach => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z
@@ -148,7 +148,7 @@ t@: A \u{2192} B \u{2192} C    (unchanged)
     \u{21B3} X \u{2192} Y \u{2192} Z",
                 note: "workspace removed, revisions remain",
             },
-            Diagram::Abandon => DiagramInfo {
+            Self::Abandon => DiagramInfo {
                 diagram: "\
 | INITIAL |  t@: A \u{2192} B \u{2192} C
 |  STATE  |  s@: \u{21B3} X \u{2192} Y \u{2192} Z

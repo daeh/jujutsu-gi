@@ -1,103 +1,29 @@
-//! Integration tests for jj_utils functions.
+//! Integration tests for `jj_utils` functions.
 //!
 //! These tests call ji's Rust functions against real jj repos in temp
 //! directories. They require `jj` and `git` to be installed.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use tempfile::TempDir;
+use std::path::PathBuf;
 
 use ji::jj_utils;
 
-// ---------------------------------------------------------------------------
-// Test harness
-// ---------------------------------------------------------------------------
+mod common;
+use common::TestRepo;
 
-struct TestRepo {
-    dir: TempDir,
-    root: PathBuf,
-}
-
-impl TestRepo {
-    fn new() -> Self {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let root = dir.path().join("repo").join("main");
-        std::fs::create_dir_all(&root).unwrap();
-
-        jj(&root, &["git", "init"]);
-        jj(&root, &["config", "set", "--repo", "user.name", "Test"]);
-        jj(&root, &["config", "set", "--repo", "user.email", "t@t.com"]);
-
-        Self { dir, root }
-    }
-
-    fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn tmp(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn commit_file(&self, filename: &str, content: &str, msg: &str) {
-        std::fs::write(self.root.join(filename), content).unwrap();
-        jj(&self.root, &["describe", "-m", msg]);
-    }
-
-    fn jj_new(&self, msg: &str) {
-        jj(&self.root, &["new", "-m", msg]);
-    }
-
-    fn change_id(&self, revset: &str) -> String {
-        jj_query(&self.root, revset, "change_id")
-    }
-
-    fn add_workspace(&self, name: &str, revision: &str) -> PathBuf {
-        let ws_path = self.tmp().join(name);
-        jj(
-            self.root(),
-            &[
-                "workspace",
-                "add",
-                &ws_path.to_string_lossy(),
-                "--revision",
-                revision,
-                "-m",
-                &format!("{name}: start"),
-            ],
-        );
-        ws_path
-    }
-}
-
-fn jj(cwd: &Path, args: &[&str]) -> String {
-    let output = Command::new("jj")
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run jj {}: {e}", args.join(" ")));
-    assert!(
-        output.status.success(),
-        "jj {} failed:\nstdout: {}\nstderr: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
-fn jj_query(repo: &Path, revset: &str, template: &str) -> String {
-    let output = Command::new("jj")
-        .arg("-R")
-        .arg(repo)
-        .args(["log", "--no-graph", "-r", revset, "-T", template])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "jj query failed for revset {revset}"
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
+/// Add a linked workspace and return its path. Specific to this binary, so it
+/// stays here rather than in the shared harness.
+fn add_workspace(repo: &TestRepo, name: &str, revision: &str) -> PathBuf {
+    let ws_path = repo.tmp().join(name);
+    repo.jj(&[
+        "workspace",
+        "add",
+        &ws_path.to_string_lossy(),
+        "--revision",
+        revision,
+        "-m",
+        &format!("{name}: start"),
+    ]);
+    ws_path
 }
 
 // ---------------------------------------------------------------------------
@@ -110,7 +36,7 @@ fn is_head_true_for_head() {
     repo.commit_file("a.txt", "a", "initial");
 
     assert!(
-        jj_utils::is_head(repo.root(), "@").unwrap(),
+        jj_utils::is_head(&repo.ctx(), "@").unwrap(),
         "@ with no children should be a head"
     );
 }
@@ -124,7 +50,7 @@ fn is_head_false_for_interior() {
     repo.commit_file("b.txt", "b", "second commit");
 
     assert!(
-        !jj_utils::is_head(repo.root(), &first).unwrap(),
+        !jj_utils::is_head(&repo.ctx(), &first).unwrap(),
         "revision with children should not be a head"
     );
 }
@@ -139,13 +65,13 @@ fn is_head_true_for_multiple_heads() {
     repo.jj_new("branch-a");
     let branch_a = repo.change_id("@");
 
-    jj(repo.root(), &["new", &base, "-m", "branch-b"]);
+    repo.jj_at(repo.root(), &["new", &base, "-m", "branch-b"]);
     let branch_b = repo.change_id("@");
 
-    assert!(jj_utils::is_head(repo.root(), &branch_a).unwrap());
-    assert!(jj_utils::is_head(repo.root(), &branch_b).unwrap());
+    assert!(jj_utils::is_head(&repo.ctx(), &branch_a).unwrap());
+    assert!(jj_utils::is_head(&repo.ctx(), &branch_b).unwrap());
     assert!(
-        !jj_utils::is_head(repo.root(), &base).unwrap(),
+        !jj_utils::is_head(&repo.ctx(), &base).unwrap(),
         "base with two children should not be a head"
     );
 }
@@ -162,7 +88,7 @@ fn is_trivial_head_empty_wip() {
 
     // @ is empty with a single-word description — trivial
     assert!(
-        jj_utils::is_trivial_head(repo.root(), "@").unwrap(),
+        jj_utils::is_trivial_head(&repo.ctx(), "@").unwrap(),
         "empty revision with single-word description should be trivial"
     );
 }
@@ -174,7 +100,7 @@ fn is_trivial_head_empty_no_description() {
     repo.jj_new("");
 
     assert!(
-        jj_utils::is_trivial_head(repo.root(), "@").unwrap(),
+        jj_utils::is_trivial_head(&repo.ctx(), "@").unwrap(),
         "empty revision with no description should be trivial"
     );
 }
@@ -187,7 +113,7 @@ fn is_trivial_head_false_with_content() {
     std::fs::write(repo.root().join("b.txt"), "b").unwrap();
 
     assert!(
-        !jj_utils::is_trivial_head(repo.root(), "@").unwrap(),
+        !jj_utils::is_trivial_head(&repo.ctx(), "@").unwrap(),
         "non-empty revision should not be trivial"
     );
 }
@@ -200,7 +126,7 @@ fn is_trivial_head_false_for_interior() {
     repo.jj_new("second");
 
     assert!(
-        !jj_utils::is_trivial_head(repo.root(), &first).unwrap(),
+        !jj_utils::is_trivial_head(&repo.ctx(), &first).unwrap(),
         "interior revision should not be a trivial head"
     );
 }
@@ -212,7 +138,7 @@ fn is_trivial_head_ji_marker() {
     repo.jj_new("(ji::step-forward)");
 
     assert!(
-        jj_utils::is_trivial_head(repo.root(), "@").unwrap(),
+        jj_utils::is_trivial_head(&repo.ctx(), "@").unwrap(),
         "empty revision with ji:: marker should be trivial"
     );
 }
@@ -225,7 +151,7 @@ fn is_trivial_head_false_multiword_description() {
 
     // Empty but with a meaningful multi-word description — not trivial
     assert!(
-        !jj_utils::is_trivial_head(repo.root(), "@").unwrap(),
+        !jj_utils::is_trivial_head(&repo.ctx(), "@").unwrap(),
         "empty revision with meaningful multi-word description should not be trivial"
     );
 }
@@ -241,7 +167,7 @@ fn check_trivial_head_returns_change_id() {
     repo.jj_new("wip");
     let expected_id = repo.change_id("@");
 
-    let result = jj_utils::check_trivial_head(repo.root(), "@").unwrap();
+    let result = jj_utils::check_trivial_head(&repo.ctx(), "@").unwrap();
     assert_eq!(
         result,
         Some(expected_id),
@@ -256,7 +182,7 @@ fn check_trivial_head_none_for_non_trivial() {
     repo.jj_new("real work here");
     std::fs::write(repo.root().join("b.txt"), "b").unwrap();
 
-    let result = jj_utils::check_trivial_head(repo.root(), "@").unwrap();
+    let result = jj_utils::check_trivial_head(&repo.ctx(), "@").unwrap();
     assert_eq!(result, None, "should return None for non-trivial revision");
 }
 
@@ -267,7 +193,7 @@ fn check_trivial_head_none_for_interior() {
     let first = repo.change_id("@");
     repo.jj_new("second");
 
-    let result = jj_utils::check_trivial_head(repo.root(), &first).unwrap();
+    let result = jj_utils::check_trivial_head(&repo.ctx(), &first).unwrap();
     assert_eq!(result, None, "should return None for interior revision");
 }
 
@@ -279,18 +205,18 @@ fn check_trivial_head_none_for_interior() {
 fn find_effective_head_skips_trivial_wip() {
     let repo = TestRepo::new();
     repo.commit_file("a.txt", "a", "initial");
-    let ws_path = repo.add_workspace("feature", "@");
+    let ws_path = add_workspace(&repo, "feature", "@");
 
     // Create a real commit, then a trivial WIP on top
-    jj(&ws_path, &["new", "-m", "real work"]);
+    repo.jj_at(&ws_path, &["new", "-m", "real work"]);
     std::fs::write(ws_path.join("f.txt"), "f").unwrap();
-    jj(&ws_path, &["describe", "-m", "real work"]);
+    repo.jj_at(&ws_path, &["describe", "-m", "real work"]);
     let real_id = repo.change_id("feature@");
 
-    jj(&ws_path, &["new", "-m", "wip"]);
+    repo.jj_at(&ws_path, &["new", "-m", "wip"]);
     // feature@ is now the empty "wip" revision
 
-    let effective = jj_utils::find_effective_head(repo.root(), "feature").unwrap();
+    let effective = jj_utils::find_effective_head(&repo.ctx(), "feature").unwrap();
     assert_eq!(
         effective, real_id,
         "effective head should skip the trivial WIP and return the real work"
@@ -301,18 +227,99 @@ fn find_effective_head_skips_trivial_wip() {
 fn find_effective_head_returns_at_when_not_trivial() {
     let repo = TestRepo::new();
     repo.commit_file("a.txt", "a", "initial");
-    let ws_path = repo.add_workspace("feature", "@");
+    let ws_path = add_workspace(&repo, "feature", "@");
 
-    jj(&ws_path, &["new", "-m", "real work"]);
+    repo.jj_at(&ws_path, &["new", "-m", "real work"]);
     std::fs::write(ws_path.join("f.txt"), "f").unwrap();
-    jj(&ws_path, &["describe", "-m", "real work"]);
+    repo.jj_at(&ws_path, &["describe", "-m", "real work"]);
     let expected = repo.change_id("feature@");
 
-    let effective = jj_utils::find_effective_head(repo.root(), "feature").unwrap();
+    let effective = jj_utils::find_effective_head(&repo.ctx(), "feature").unwrap();
     assert_eq!(
         effective, expected,
         "effective head should be @ when it's not trivial"
     );
+}
+
+/// The two effective-head algorithms disagreed when `@` was an *interior*
+/// revision that was empty and trivially described: the gated one returned `@`
+/// as-is, the ungated content-walk walked past it. Now there is one algorithm,
+/// so planning and bookmark placement cannot land on different revisions.
+#[test]
+fn effective_head_of_interior_trivial_at_is_at_itself() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "initial");
+    let ws_path = add_workspace(&repo, "feature", "@");
+
+    repo.jj_at(&ws_path, &["new", "-m", "real work"]);
+    std::fs::write(ws_path.join("f.txt"), "f").unwrap();
+    repo.jj_at(&ws_path, &["describe", "-m", "real work"]);
+
+    // An empty, trivially described revision …
+    repo.jj_at(&ws_path, &["new", "-m", "wip"]);
+    let interior = repo.change_id("feature@");
+    // … given a child, so it is no longer a graph head, then move back onto it.
+    repo.jj_at(&ws_path, &["new", "-m", "child work"]);
+    std::fs::write(ws_path.join("c.txt"), "c").unwrap();
+    repo.jj_at(&ws_path, &["describe", "-m", "child work"]);
+    repo.jj_at(&ws_path, &["edit", &interior]);
+
+    assert_eq!(
+        repo.change_id("feature@"),
+        interior,
+        "setup: feature@ is the interior trivial revision"
+    );
+
+    let effective = jj_utils::find_effective_head(&repo.ctx(), "feature").unwrap();
+    assert_eq!(
+        effective, interior,
+        "an interior @ is returned as-is: the graph-head gate gets no chance to walk"
+    );
+
+    // And the two entry points now agree by construction.
+    let info = jj_utils::resolve_workspace_head_info(&repo.ctx(), "feature").unwrap();
+    assert_eq!(info.effective_head, effective);
+    assert_eq!(info.actual_head, interior);
+    assert!(
+        info.trivial_id.is_none(),
+        "an interior revision is not a trivial *head*"
+    );
+}
+
+/// The other disagreement was at `MAX_TRIVIAL_WALK`: the walks started one
+/// revision apart, so they stopped one apart. Pin where the single walk lands
+/// on a chain longer than the limit.
+#[test]
+fn effective_head_stops_at_the_trivial_walk_depth_limit() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "initial");
+    let ws_path = add_workspace(&repo, "feature", "@");
+
+    repo.jj_at(&ws_path, &["new", "-m", "real work"]);
+    std::fs::write(ws_path.join("f.txt"), "f").unwrap();
+    repo.jj_at(&ws_path, &["describe", "-m", "real work"]);
+    let real_id = repo.change_id("feature@");
+
+    // 15 stacked trivial revisions — well past the 10-step limit.
+    let mut trivials = Vec::new();
+    for _ in 0..15 {
+        repo.jj_at(&ws_path, &["new", "-m", "wip"]);
+        trivials.push(repo.change_id("feature@"));
+    }
+
+    let effective = jj_utils::find_effective_head(&repo.ctx(), "feature").unwrap();
+    assert_ne!(
+        effective, real_id,
+        "the content-bearing revision is beyond the limit, so it is not reached"
+    );
+    assert!(
+        trivials.contains(&effective),
+        "the walk stops on one of the trivial revisions it examined, not somewhere else"
+    );
+
+    // Whatever it is, both entry points name it.
+    let info = jj_utils::resolve_workspace_head_info(&repo.ctx(), "feature").unwrap();
+    assert_eq!(info.effective_head, effective);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,19 +330,20 @@ fn find_effective_head_returns_at_when_not_trivial() {
 fn step_head_creates_trivial_wip() {
     let repo = TestRepo::new();
     repo.commit_file("a.txt", "a", "initial");
-    let ws_path = repo.add_workspace("feature", "@");
+    let ws_path = add_workspace(&repo, "feature", "@");
 
-    jj(&ws_path, &["new", "-m", "real work"]);
+    repo.jj_at(&ws_path, &["new", "-m", "real work"]);
     std::fs::write(ws_path.join("f.txt"), "f").unwrap();
-    jj(&ws_path, &["describe", "-m", "real work"]);
+    repo.jj_at(&ws_path, &["describe", "-m", "real work"]);
     let before = repo.change_id("feature@");
 
-    let new_head = jj_utils::step_head(repo.root(), "feature", &ws_path, None, None).unwrap();
+    let feature = repo.assessed("feature", &ws_path);
+    let new_head = jj_utils::step_head(&repo.ctx(), &feature, None, None).unwrap();
     assert_ne!(new_head, before, "step_head should create a new revision");
 
     // The new head should be trivial
     assert!(
-        jj_utils::is_trivial_head(repo.root(), &new_head).unwrap(),
+        jj_utils::is_trivial_head(&repo.ctx(), &new_head).unwrap(),
         "newly created step head should be trivial"
     );
 }
@@ -344,12 +352,13 @@ fn step_head_creates_trivial_wip() {
 fn step_head_noop_when_already_trivial() {
     let repo = TestRepo::new();
     repo.commit_file("a.txt", "a", "initial");
-    let ws_path = repo.add_workspace("feature", "@");
+    let ws_path = add_workspace(&repo, "feature", "@");
 
-    jj(&ws_path, &["new", "-m", "wip"]);
+    repo.jj_at(&ws_path, &["new", "-m", "wip"]);
     let before = repo.change_id("feature@");
 
-    let result = jj_utils::step_head(repo.root(), "feature", &ws_path, None, None).unwrap();
+    let feature = repo.assessed("feature", &ws_path);
+    let result = jj_utils::step_head(&repo.ctx(), &feature, None, None).unwrap();
     assert_eq!(
         result, before,
         "step_head should be a no-op when already trivial"
@@ -393,18 +402,18 @@ fn make_desc_empty_detail_same_as_none() {
 fn make_head_creates_revision_on_parent() {
     let repo = TestRepo::new();
     repo.commit_file("a.txt", "a", "initial");
-    let ws_path = repo.add_workspace("feature", "@");
+    let ws_path = add_workspace(&repo, "feature", "@");
 
-    jj(&ws_path, &["new", "-m", "work"]);
+    repo.jj_at(&ws_path, &["new", "-m", "work"]);
     std::fs::write(ws_path.join("f.txt"), "f").unwrap();
-    jj(&ws_path, &["describe", "-m", "work"]);
+    repo.jj_at(&ws_path, &["describe", "-m", "work"]);
     let work_id = repo.change_id("feature@");
 
+    let feature = repo.assessed("feature", &ws_path);
     let new_id = jj_utils::make_head(
-        repo.root(),
-        "feature",
-        &ws_path,
-        Some(&work_id),
+        &repo.ctx(),
+        &feature,
+        Some(&ji::mutation_rev::MutationRev::change(&work_id).unwrap()),
         jj_utils::Op::FastForward,
         Some("test"),
         None,
@@ -417,5 +426,113 @@ fn make_head_creates_revision_on_parent() {
     assert_eq!(
         parent, work_id,
         "new head should be on top of the specified parent"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Singular-bookmark resolution — the five-clause contract
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_singular_bookmark_finds_an_exact_match() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "base");
+    let base = repo.change_id("@");
+    repo.jj_at(
+        repo.root(),
+        &["bookmark", "create", "feat", "--revision", "@"],
+    );
+
+    let found = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "feat")
+        .expect("resolution should succeed")
+        .expect("bookmark should be found");
+    assert_eq!(found.name, "feat");
+    assert_eq!(found.change_id, base);
+}
+
+#[test]
+fn resolve_singular_bookmark_reports_absence_as_ok_none() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "base");
+
+    let found = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "nope")
+        .expect("absence is not an error");
+    assert!(
+        found.is_none(),
+        "an absent bookmark is Ok(None), not an error"
+    );
+}
+
+#[test]
+fn resolve_singular_bookmark_recovers_a_sanitized_slash_alias() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "base");
+    let base = repo.change_id("@");
+    // The workspace directory would have been named `feat-x`; the bookmark is `feat/x`.
+    repo.jj_at(
+        repo.root(),
+        &["bookmark", "create", "feat/x", "--revision", "@"],
+    );
+
+    let found = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "feat-x")
+        .expect("resolution should succeed")
+        .expect("the slash alias should be recovered");
+    assert_eq!(found.name, "feat/x");
+    assert_eq!(found.change_id, base);
+}
+
+#[test]
+fn resolve_singular_bookmark_prefers_an_exact_match_over_a_slash_alias() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "base");
+    let base = repo.change_id("@");
+    repo.jj_new("second");
+    repo.commit_file("b.txt", "b", "second");
+    let second = repo.change_id("@");
+
+    // Both exist; `feat-x` is exact and must win outright rather than being
+    // treated as ambiguous against the alias.
+    repo.jj_at(
+        repo.root(),
+        &["bookmark", "create", "feat-x", "--revision", &base],
+    );
+    repo.jj_at(
+        repo.root(),
+        &["bookmark", "create", "feat/x", "--revision", &second],
+    );
+
+    let found = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "feat-x")
+        .expect("an exact match plus an alias is not ambiguous")
+        .expect("bookmark should be found");
+    assert_eq!(found.name, "feat-x");
+    assert_eq!(found.change_id, base);
+}
+
+#[test]
+fn resolve_singular_bookmark_errors_on_an_ambiguous_fallback() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "a", "base");
+    let base = repo.change_id("@");
+    repo.jj_new("second");
+    repo.commit_file("b.txt", "b", "second");
+    let second = repo.change_id("@");
+
+    // Both sanitize to `feat-x-y`, and neither is an exact match. Picking one
+    // by timestamp — as `latest()` used to — would silently choose a bookmark.
+    repo.jj_at(
+        repo.root(),
+        &["bookmark", "create", "feat/x-y", "--revision", &base],
+    );
+    repo.jj_at(
+        repo.root(),
+        &["bookmark", "create", "feat-x/y", "--revision", &second],
+    );
+
+    let err = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "feat-x-y")
+        .expect_err("two aliases sanitizing to one name must be an error");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("ambiguous"),
+        "error should name the ambiguity, got: {msg}"
     );
 }

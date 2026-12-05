@@ -1,4 +1,5 @@
 use super::status::StatusLevel;
+use crate::approvals::{render_line, render_path, render_template};
 use crate::jujutsu::{DiffSummary, FileChangeKind, Workspace};
 use crate::text_utils;
 use crossterm::event::KeyCode;
@@ -23,7 +24,16 @@ pub(crate) struct WorkspaceList {
     state: ListState,
     sort_order: SortOrder,
     stale_names: HashSet<String>,
-    /// Graph position of each workspace's change_id (first occurrence in line_heads).
+    /// Workspace name → one-line reason it is not usable as a workspace of this
+    /// repository. Purely presentational and precomputed: `draw` reads this
+    /// map and never assesses anything itself, which is what lets the in-crate
+    /// render tests run against a fake `/repo` fixture.
+    ///
+    /// An indeterminate assessment is absent here: it blocks mutating dialogs
+    /// via `DialogBlock::AttachmentUndetermined` instead of claiming the
+    /// workspace is broken.
+    broken: HashMap<String, String>,
+    /// Graph position of each workspace's `change_id` (first occurrence in `line_heads`).
     graph_positions: HashMap<String, usize>,
     /// Vertical scroll offset for the description/files panel.
     desc_scroll: u16,
@@ -51,6 +61,7 @@ impl WorkspaceList {
             state: ListState::default(),
             sort_order,
             stale_names: HashSet::new(),
+            broken: HashMap::new(),
             graph_positions,
             desc_scroll: 0,
             desc_area: Rect::default(),
@@ -124,6 +135,19 @@ impl WorkspaceList {
         self.stale_names.contains(name)
     }
 
+    pub(crate) fn set_broken(&mut self, broken: HashMap<String, String>) {
+        self.broken = broken;
+    }
+
+    pub(crate) fn is_broken(&self, name: &str) -> bool {
+        self.broken.contains_key(name)
+    }
+
+    /// The one-line reason, for the selected-row detail line.
+    pub(crate) fn broken_reason(&self, name: &str) -> Option<&str> {
+        self.broken.get(name).map(String::as_str)
+    }
+
     pub(crate) fn select_index(&mut self, index: usize) {
         if index < self.workspaces.len() {
             self.state.select(Some(index));
@@ -143,11 +167,11 @@ impl WorkspaceList {
         }
         let current = self.state.selected().unwrap_or(0);
         match key {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 let next = if current == 0 { len - 1 } else { current - 1 };
                 self.state.select(Some(next));
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 let next = if current >= len - 1 { 0 } else { current + 1 };
                 self.state.select(Some(next));
             }
@@ -193,14 +217,16 @@ impl WorkspaceList {
                 };
                 Line::from(vec![
                     Span::styled(prefix, Style::default().fg(color).bold()),
-                    Span::styled(fc.path.clone(), Style::default().fg(color)),
+                    // A repository-supplied path, escaped like every other
+                    // repository-supplied string on this pane.
+                    Span::styled(render_line(&fc.path), Style::default().fg(color)),
                 ])
             })
             .collect();
 
         if let Some(stat) = &summary.stat_line {
             lines.push(Line::from(Span::styled(
-                stat.clone(),
+                render_line(stat),
                 Style::default().dim(),
             )));
         }
@@ -238,7 +264,7 @@ impl WorkspaceList {
         // Build help hints first so we know how many rows to allocate for the
         // help bar. Wrapping happens at `inner.width` (the full content width;
         // chunks below don't add horizontal margin). The clamp keeps help
-        // from running away on very narrow / very short panes — at extreme
+        // from running away on very narrow / very short panes; at extreme
         // shortness ratatui's solver will shrink the list below Min(1).
         let mut hints: Vec<super::key_hints::Hint> = vec![
             super::key_hints::key_pair("?", " help  "),
@@ -260,12 +286,11 @@ impl WorkspaceList {
             hints.push(super::key_hints::key_pair("Z", " undo  "));
         }
         if let Some(level) = status_level {
-            hints.push(super::key_hints::marker(
-                "STATUS ",
-                Style::default().fg(level.color()).bold(),
+            hints.push(super::key_hints::chip(
+                "STATUS:",
+                &[("p", "copy"), ("P", "clear")],
+                level.color(),
             ));
-            hints.push(super::key_hints::key_pair("p", " copy  "));
-            hints.push(super::key_hints::key_pair("P", " clear  "));
         }
         let help_lines = super::key_hints::wrap_hints(hints, inner.width);
         let max_help = inner.height.saturating_sub(5).max(1);
@@ -303,15 +328,32 @@ impl WorkspaceList {
                 } else {
                     &ws.change_id
                 };
-                let gutter = if ws.is_current { "@ " } else { "+ " };
-                let gutter_style = if ws.is_current {
+                // Broken outranks both markers: an unusable workspace must be
+                // visible even when it is the current one, and the name color
+                // still distinguishes the two. Same 2-char width.
+                let broken = self.is_broken(&ws.name);
+                let gutter = if broken {
+                    "! "
+                } else if ws.is_current {
+                    "@ "
+                } else {
+                    "+ "
+                };
+                let gutter_style = if broken {
+                    Style::default().fg(Color::Blue).bold()
+                } else if ws.is_current {
                     Style::default().fg(Color::Green)
                 } else {
                     Style::default().dim()
                 };
+                // The empty-path sentinel is one cause of brokenness, not a
+                // separate visual class: an unresolvable root assesses as
+                // `RootUnavailable` and is already in `broken`. This fallback
+                // keeps a row reading as broken between a list rebuild and the
+                // assessment that follows it.
                 let orphaned = ws.path.as_os_str().is_empty();
                 let stale = self.is_stale(&ws.name);
-                let name_style = if orphaned {
+                let name_style = if broken || orphaned {
                     Style::default().fg(Color::Blue)
                 } else if stale {
                     Style::default().fg(Color::Red)
@@ -321,21 +363,33 @@ impl WorkspaceList {
                     Style::default()
                 };
 
-                // Build bookmark display: head bookmarks shown normally, behind in parens
+                // Every repository-supplied string below is escaped before it is
+                // measured or drawn, as on the status line.
+                //
+                // ratatui filters zero-width graphemes on the way into the
+                // buffer, so an unescaped control byte does not repaint the
+                // terminal; it disappears. A workspace named "a\u{7}b" would
+                // render as "ab", indistinguishable from one named "ab", and
+                // `x\u{1b}[2Jy` would show as `x[2Jy`, with nothing marking the
+                // loss.
+                //
+                // Escaped before truncation, so the column width bounds what is
+                // drawn and no escape is cut in half.
                 let mut bm_parts: Vec<String> = Vec::new();
                 for (bm, _) in &ws.bookmarks_at_head {
-                    bm_parts.push(bm.clone());
+                    bm_parts.push(render_line(bm));
                 }
                 for (bm, _) in &ws.bookmarks_behind {
-                    bm_parts.push(format!("({bm})"));
+                    bm_parts.push(format!("({})", render_line(bm)));
                 }
                 let bookmark_display = bm_parts.join(", ");
                 let bookmark_display = text_utils::truncate_end(&bookmark_display, BOOKMARK_W - 1);
 
-                let first_line = ws.description.lines().next().unwrap_or("");
-                let desc = text_utils::truncate_end(first_line, 50);
+                let desc = text_utils::workspace_description_column(&ws.description);
+                let desc = text_utils::truncate_end(&desc, 50);
 
-                let name_display = text_utils::truncate_end(&ws.name, NAME_W - 1);
+                let name = render_line(&ws.name);
+                let name_display = text_utils::truncate_end(&name, NAME_W - 1);
 
                 let id_style = if stale {
                     Style::default().fg(Color::Red)
@@ -380,16 +434,21 @@ impl WorkspaceList {
                 frame.render_widget(widget, chunks[2]);
             } else {
                 let ws = self.selected_workspace().unwrap();
+                // Escaped per line: this panel is multi-line, and
+                // `render_line` on the whole description would turn every
+                // newline into `\u{a}`. `render_template` escapes each line and
+                // the join restores the newlines.
+                let escaped = |text: &str| render_template(text).join("\n");
                 let desc_text = if let Some(overr) = description_override {
                     if overr.is_empty() {
                         "(no description)".to_string()
                     } else {
-                        overr.to_string()
+                        escaped(overr)
                     }
                 } else if ws.description.is_empty() {
                     "(no description)".to_string()
                 } else {
-                    ws.description.clone()
+                    escaped(&ws.description)
                 };
                 self.desc_content_height = wrapped_line_count(&desc_text, inner_width);
                 let widget = Paragraph::new(desc_text)
@@ -401,22 +460,37 @@ impl WorkspaceList {
             }
         }
 
-        // Path of selected workspace (right-truncated: show the tail)
+        // Path of selected workspace (right-truncated: show the tail). A broken
+        // workspace appends its reason, so start-truncation keeps the
+        // diagnostic rather than the path head: for that row the reason is
+        // what the user needs. The full repair guidance goes to the status line.
         if let Some(ws) = self.selected_workspace() {
-            let path_raw = ws.path.display().to_string();
-            let path_str = if path_raw.is_empty() {
+            // Escaped like every other repository-supplied string on this pane.
+            // `render_path` rather than `render_line`: a root is bytes, and
+            // `display()` would replace an invalid sequence with U+FFFD, making
+            // distinct paths look alike.
+            let path_raw = render_path(&ws.path);
+            let mut path_str = if path_raw.is_empty() {
                 "(unavailable)".to_string()
             } else {
                 path_raw
             };
+            let broken = self.broken_reason(&ws.name);
+            if let Some(reason) = broken {
+                path_str.push_str("  —  ");
+                path_str.push_str(reason);
+            }
             let path_block = Block::bordered()
                 .border_style(Style::default().fg(Color::DarkGray))
                 .border_type(BorderType::Rounded);
             let inner_w = chunks[3].width.saturating_sub(2) as usize; // minus borders
             let display = text_utils::truncate_start(&path_str, inner_w);
-            let path = Paragraph::new(display)
-                .style(Style::default().dim())
-                .block(path_block);
+            let style = if broken.is_some() {
+                Style::default().fg(Color::Blue)
+            } else {
+                Style::default().dim()
+            };
+            let path = Paragraph::new(display).style(style).block(path_block);
             frame.render_widget(path, chunks[3]);
         }
 

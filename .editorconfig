@@ -8,11 +8,30 @@ indent_size = 4
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-[*.{toml,yml,yaml,md}]
+[*.{toml,yml,yaml}]
 indent_size = 2
+
+# Matches tabWidth in .config/prettier.json5, which formats these.
+[*.{json,json5,code-workspace}]
+indent_size = 2
+
+# 2 matches what mdformat and rumdl's MD007 both emit for nested list items;
+# rumdl is told to ignore .editorconfig (editorconfig = false), so this governs
+# editors only and must not contradict the formatters.
+[*.md]
+indent_size = 2
+max_line_length = 100
 
 [*.fish]
 indent_size = 4
+
+# Read by shfmt, which honors .editorconfig only when given no formatting flags —
+# so `task fmt:sh` passes none. space_redirects keeps `echo x > f` from becoming
+# `echo x >f`; both keys are mirrored by the shfmt invocations in
+# .config/rumdl.toml, which format shell code blocks embedded in Markdown.
+[*.{sh,bash,zsh}]
+switch_case_indent = true
+space_redirects = true
 
 [Makefile]
 indent_style = tab

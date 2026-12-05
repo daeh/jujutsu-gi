@@ -1,14 +1,16 @@
 use super::dialog_common::{
-    self, DialogLayout, HelpBinding, SyncMode, SyncModeInfo, TargetWorkspace,
+    self, DialogLayout, Footer, FooterKey, SyncMode, SyncModeInfo, TargetWorkspace,
 };
 use super::dialog_info::Diagram;
+use crate::commands::BookmarkPlan;
 pub(crate) use crate::commands::types::{BookmarkAction, DialogIntent, Operation};
-use crate::{commands, graph, jj_utils, jujutsu, jujutsu::RevisionInfo};
+use crate::workspace_link::RepoContext;
+use crate::{commands, graph, jj_utils, jujutsu, jujutsu::OpHeadId, jujutsu::RevisionInfo};
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub(crate) struct CloseDialog {
     pub workspace_name: String,
@@ -18,28 +20,32 @@ pub(crate) struct CloseDialog {
     pub intent: DialogIntent,
     pub targets: Vec<TargetWorkspace>,
     pub target_index: usize,
-    /// Index into all_operations() for the currently highlighted operation.
+    /// Index into `all_operations()` for the currently highlighted operation.
     pub selected_index: usize,
-    /// Repository root (needed for close-mode recomputation on target cycle).
-    pub repo_root: PathBuf,
+    /// The anchored repository, carried so every recomputation this dialog
+    /// makes is re-validated against the repository the session anchored to.
+    pub ctx: RepoContext,
     /// Mode info for transfer/close state detection.
     pub close_info: Option<SyncModeInfo>,
     /// Bookmark action to perform on close.
     pub bookmark_action: BookmarkAction,
     /// Non-singular bookmark names in the workspace's revision chain.
     pub bookmarks: Vec<String>,
-    /// The singular bookmark derived from the source workspace name (auto-advanced).
-    pub singular_bookmark: Option<String>,
-    /// The singular bookmark derived from the current target workspace name.
-    /// Recomputed when the target cycles.
-    pub target_singular_bookmark: Option<String>,
+    /// Bookmark plans keyed by the *resolved* operation, from the same
+    /// `commands::plan_bookmarks` execution consumes. `None` records a
+    /// planning failure, which blocks confirmation.
+    ///
+    /// Populated lazily: planning costs jj calls, so an operation is planned
+    /// the first time the selection lands on it and reused afterwards. Always
+    /// from a key handler, never from a render, so nothing shells out mid-draw.
+    bookmark_plans: HashMap<Operation, Option<BookmarkPlan>>,
     /// Config workspace-path template (for target singular-bookmark identification).
     workspace_path_template: String,
     /// Repository display name (for target singular-bookmark identification).
     repo_name: String,
     /// Cached shortest-prefix forms of change IDs (full → shortest).
     shortest_ids: HashMap<String, String>,
-    /// Cached result of `is_effectively_linear` — recomputed when target cycles.
+    /// Cached result of `is_effectively_linear`; recomputed when target cycles.
     squashable: bool,
     /// Resolved change ID of the squash target (set when squashable is true).
     squash_target: Option<String>,
@@ -56,11 +62,14 @@ pub(crate) struct CloseDialog {
     pub source_missing: bool,
     /// Op head at the last point the dialog's data was made fresh (open or an
     /// in-place stale refresh). The execute gate compares the current op head
-    /// against this, not `close_info.op_head` — `recompute_close_mode()`
+    /// against this, not `close_info.op_head`: `recompute_close_mode()`
     /// re-stamps the latter to "now" on every target cycle, which would
     /// otherwise mask external movement (stale revisions/bookmarks/target ids)
     /// from the gate.
-    pub freshness_baseline: String,
+    ///
+    /// `None` means there is no baseline to compare against, and the execute
+    /// gate refuses on it (see `SyncDialog::freshness_baseline`).
+    pub freshness_baseline: Option<OpHeadId>,
 }
 
 impl CloseDialog {
@@ -72,9 +81,8 @@ impl CloseDialog {
         intent: DialogIntent,
         targets: Vec<TargetWorkspace>,
         default_target_idx: usize,
-        repo_root: PathBuf,
+        ctx: RepoContext,
         bookmarks: Vec<String>,
-        singular_bookmark: Option<String>,
         workspace_path_template: String,
         repo_name: String,
     ) -> Self {
@@ -87,12 +95,11 @@ impl CloseDialog {
             targets,
             target_index: default_target_idx,
             selected_index: 0,
-            repo_root,
+            ctx,
             close_info: None,
             bookmark_action: BookmarkAction::NoAction,
             bookmarks,
-            singular_bookmark,
-            target_singular_bookmark: None,
+            bookmark_plans: HashMap::new(),
             workspace_path_template,
             repo_name,
             shortest_ids: HashMap::new(),
@@ -101,21 +108,18 @@ impl CloseDialog {
             notice: Vec::new(),
             target_unavailable: None,
             source_missing: false,
-            freshness_baseline: String::new(),
+            freshness_baseline: None,
         };
         dialog.recompute_close_mode();
+        dialog.ensure_bookmark_plan();
         // Baseline = op head when this dialog's data was first made fresh
         // (the open handler snapshotted via refresh() immediately before).
-        dialog.freshness_baseline = dialog
-            .close_info
-            .as_ref()
-            .map(|i| i.op_head.clone())
-            .unwrap_or_default();
+        dialog.freshness_baseline = dialog.close_info.as_ref().map(|i| i.op_head.clone());
         dialog
     }
 
     /// Re-anchor the freshness baseline (call after an in-place refresh).
-    pub(crate) fn set_freshness_baseline(&mut self, op_head: String) {
+    pub(crate) fn set_freshness_baseline(&mut self, op_head: Option<OpHeadId>) {
         self.freshness_baseline = op_head;
     }
 
@@ -152,43 +156,122 @@ impl CloseDialog {
     /// Recompute close-mode info for the current target.
     /// Always refreshes the shortest-ID cache (needed for both Transfer and Close).
     pub(crate) fn recompute_close_mode(&mut self) {
-        self.close_info = self.selected_target().map(|target| {
-            Self::detect_close_mode(&self.repo_root, &self.workspace_name, &target.name)
-        });
-        self.target_singular_bookmark = self
-            .selected_target()
-            .and_then(|t| {
-                jj_utils::identify_singular_bookmark(
-                    &self.repo_root,
-                    &self.workspace_path_template,
-                    &self.repo_name,
-                    &t.name,
-                )
-            })
-            .map(|(name, _)| name);
+        // As in the sync dialog: a failed op-head read leaves no cached info,
+        // which is what the execute gate refuses on.
+        let target_name = self.selected_target().map(|t| t.name.clone());
+        self.close_info = match target_name {
+            None => None,
+            Some(name) => match Self::detect_close_mode(&self.ctx, &self.workspace_name, &name) {
+                Ok(info) => Some(info),
+                Err(e) => {
+                    self.notice
+                        .push(format!("could not read repository state: {e:#}"));
+                    None
+                }
+            },
+        };
+        // Every cached plan was built against the previous state.
+        self.bookmark_plans.clear();
         self.squashable = self
             .close_info
             .as_ref()
             .map(|info| {
-                graph::is_effectively_linear(&self.repo_root, &info.lca, &info.src_effective_head)
+                graph::is_effectively_linear(&self.ctx, &info.lca, &info.src_effective_head)
                     .unwrap_or(false)
             })
             .unwrap_or(false);
         self.squash_target = if self.squashable {
             self.close_info.as_ref().and_then(|info| {
-                jj_utils::resolve_change_id(
-                    &self.repo_root,
-                    &format!("latest(roots({}..{}))", info.lca, info.src_effective_head),
-                )
-                .ok()
+                // Same derivation planning and execution use, so the preview's
+                // squash target and the revision squashed into cannot differ.
+                jj_utils::resolve_squash_root(&self.ctx, &info.lca, &info.src_effective_head).ok()
             })
         } else {
             None
         };
         self.recompute_shortest_ids();
+        self.ensure_bookmark_plan();
     }
 
-    /// Recompute shortest-prefix cache for all change IDs used in planned_commands.
+    /// Resolve an adaptive selection to the operation execution will actually
+    /// run, through the same `commands` resolvers close and transfer use.
+    fn resolve_operation(&self, op: Operation) -> Option<Operation> {
+        let mode = &self.close_info.as_ref()?.mode;
+        match op {
+            Operation::AdaptiveMerge => commands::resolve_adaptive_transfer(mode).ok(),
+            Operation::AdaptiveClose => commands::resolve_adaptive_close(mode).ok(),
+            concrete => Some(concrete),
+        }
+    }
+
+    /// Plan the selected operation's bookmark placements, unless already
+    /// cached for it. A planning failure is recorded and surfaced; it must not
+    /// read as "this workspace has no bookmark", which would drop a preview
+    /// line the executor still acts on.
+    pub(crate) fn ensure_bookmark_plan(&mut self) {
+        let Some(resolved) = self.selected_op().and_then(|op| self.resolve_operation(op)) else {
+            return;
+        };
+        if self.bookmark_plans.contains_key(&resolved) {
+            return;
+        }
+        let (Some(info), Some(target_name)) = (
+            self.close_info.clone(),
+            self.selected_target().map(|t| t.name.clone()),
+        ) else {
+            return;
+        };
+        let planned = commands::plan_bookmarks(
+            &self.ctx,
+            commands::ResolvedOperation::Concrete(resolved),
+            &info,
+            &self.workspace_name,
+            &target_name,
+            &self.workspace_path_template,
+            &self.repo_name,
+        );
+        let entry = match planned {
+            Ok(plan) => {
+                let ids: Vec<&str> = plan
+                    .fingerprint
+                    .destinations
+                    .iter()
+                    .map(crate::commands::ChangeId::as_str)
+                    .collect();
+                match jujutsu::shortest_change_ids(&self.ctx, &ids) {
+                    Ok(extra) => self.shortest_ids.extend(extra),
+                    Err(e) => self
+                        .notice
+                        .push(format!("could not shorten change ids: {e:#}")),
+                }
+                Some(plan)
+            }
+            Err(e) => {
+                self.notice.push(format!("bookmark planning failed: {e:#}"));
+                None
+            }
+        };
+        self.bookmark_plans.insert(resolved, entry);
+    }
+
+    /// The plan for the selected operation, once planned. `None` covers both
+    /// "not yet planned" and "planning failed"; [`Self::planning_failed`]
+    /// distinguishes them for the execute gate.
+    pub(crate) fn bookmark_plan(&self, operation: Operation) -> Option<&BookmarkPlan> {
+        // Resolving first makes this idempotent for an already-concrete
+        // operation, so callers need not know which they hold.
+        let resolved = self.resolve_operation(operation)?;
+        self.bookmark_plans.get(&resolved)?.as_ref()
+    }
+
+    /// Whether the selected operation could not be planned.
+    pub(crate) fn planning_failed(&self) -> bool {
+        self.selected_op()
+            .and_then(|op| self.resolve_operation(op))
+            .is_some_and(|resolved| matches!(self.bookmark_plans.get(&resolved), Some(None)))
+    }
+
+    /// Recompute shortest-prefix cache for all change IDs used in `planned_commands`.
     pub(crate) fn recompute_shortest_ids(&mut self) {
         let mut ids: Vec<&str> = Vec::new();
         // Target
@@ -218,26 +301,34 @@ impl CloseDialog {
         if let Some(id) = &self.squash_target {
             ids.push(id);
         }
-        self.shortest_ids = jujutsu::shortest_change_ids(&self.repo_root, &ids);
+        self.shortest_ids = match jujutsu::shortest_change_ids(&self.ctx, &ids) {
+            Ok(map) => map,
+            Err(e) => {
+                self.notice
+                    .push(format!("could not shorten change ids: {e:#}"));
+                HashMap::new()
+            }
+        };
     }
 
-    /// Look up the shortest prefix for a change ID, falling back to 4-char truncation.
+    /// The shortest prefix jj proved unique, or the full id.
     fn shortest<'a>(&'a self, id: &'a str) -> &'a str {
-        self.shortest_ids
-            .get(id)
-            .map(|s| s.as_str())
-            .unwrap_or(&id[..id.len().min(4)])
+        dialog_common::prefix_or_full(&self.shortest_ids, id)
     }
 
     /// Detect the sync state between source and target workspaces.
-    fn detect_close_mode(repo: &Path, src_name: &str, tgt_name: &str) -> SyncModeInfo {
-        commands::detect_sync_mode(repo, src_name, tgt_name)
+    fn detect_close_mode(
+        ctx: &RepoContext,
+        src_name: &str,
+        tgt_name: &str,
+    ) -> anyhow::Result<SyncModeInfo> {
+        commands::detect_sync_mode(ctx, src_name, tgt_name)
     }
 
     /// Dialog-internal key handling: operation navigation, target cycling,
     /// and toggles. Returns true if the target selection changed (the caller
-    /// resyncs the graph). Confirm/copy/Esc — and the freshness gate and
-    /// deferred execution they trigger — stay with the App.
+    /// resyncs the graph). Confirm/copy/Esc (and the freshness gate and
+    /// deferred execution they trigger) stay with the App.
     pub(crate) fn handle_key(&mut self, key: KeyCode) -> bool {
         match key {
             // Navigate operations
@@ -288,6 +379,7 @@ impl CloseDialog {
 
     pub(crate) fn move_up(&mut self) {
         self.selected_index = self.selected_index.saturating_sub(1);
+        self.ensure_bookmark_plan();
     }
 
     pub(crate) fn move_down(&mut self) {
@@ -295,12 +387,14 @@ impl CloseDialog {
         if self.selected_index < max {
             self.selected_index += 1;
         }
+        self.ensure_bookmark_plan();
     }
 
     /// Jump selection to the given operation, if it exists in the list.
     pub(crate) fn jump_to(&mut self, op: Operation) {
         if let Some(idx) = self.all_operations().iter().position(|o| *o == op) {
             self.selected_index = idx;
+            self.ensure_bookmark_plan();
         }
     }
 
@@ -309,7 +403,7 @@ impl CloseDialog {
         let ops = self.all_operations();
         let mut num_idx = 0usize;
         for (i, op) in ops.iter().enumerate() {
-            let op_key = Self::op_key(op, num_idx);
+            let op_key = Self::op_key(*op, num_idx);
             if !matches!(
                 op,
                 Operation::AdaptiveMerge
@@ -321,12 +415,22 @@ impl CloseDialog {
             }
             if op_key == key.to_string() {
                 self.selected_index = i;
+                self.ensure_bookmark_plan();
                 return;
             }
         }
     }
 
     /// The currently highlighted operation.
+    /// `y`/`Enter` runs the selected operation, `c` copies its commands.
+    pub(crate) fn footer(&self) -> Footer<'static> {
+        Footer::new(vec![
+            accept_key(self.selected_op(), !self.all_operations().is_empty()),
+            FooterKey::secondary("c", "copy"),
+            FooterKey::secondary("Esc", "cancel"),
+        ])
+    }
+
     pub(crate) fn selected_op(&self) -> Option<Operation> {
         self.all_operations().get(self.selected_index).copied()
     }
@@ -358,7 +462,7 @@ impl CloseDialog {
     }
 
     /// Whether the source's unique chain is effectively linear (squashable).
-    /// Cached — recomputed in `recompute_close_mode()`.
+    /// Cached; recomputed in `recompute_close_mode()`.
     fn is_squashable(&self) -> bool {
         self.squashable
     }
@@ -380,7 +484,7 @@ impl CloseDialog {
                         Operation::Merge,
                     ];
                     if squashable() {
-                        ops.push(Operation::MergeSquash);
+                        ops.push(Operation::Squash);
                     }
                     ops
                 }
@@ -396,7 +500,7 @@ impl CloseDialog {
                         Operation::Rebase,
                     ];
                     if squashable() {
-                        ops.push(Operation::MergeSquash);
+                        ops.push(Operation::Squash);
                     }
                     ops
                 }
@@ -410,14 +514,14 @@ impl CloseDialog {
                         Operation::MergeClose,
                     ];
                     if squashable() {
-                        ops.push(Operation::MergeSquashClose);
+                        ops.push(Operation::SquashClose);
                     }
                     ops
                 }
                 Some(SyncMode::Diverged) => {
                     let mut ops = vec![Operation::AdaptiveClose, Operation::MergeClose];
                     if squashable() {
-                        ops.push(Operation::MergeSquashClose);
+                        ops.push(Operation::SquashClose);
                     }
                     ops
                 }
@@ -427,17 +531,17 @@ impl CloseDialog {
         }
     }
 
-    fn op_label(op: &Operation) -> &'static str {
+    fn op_label(op: Operation) -> &'static str {
         match op {
             Operation::Merge => "merge",
             Operation::AdaptiveMerge => "adaptive",
             Operation::FastForwardTarget | Operation::FastForwardSource => "fast forward",
             Operation::MergeAbandonOld => "merge (old)",
             Operation::Rebase => "rebase",
-            Operation::MergeSquash => "squash merge",
+            Operation::Squash => "squash",
             Operation::AdaptiveClose => "adaptive",
             Operation::MergeClose => "merge",
-            Operation::MergeSquashClose => "squash merge",
+            Operation::SquashClose => "squash",
             Operation::FastForwardTargetClose => "fast forward",
             Operation::Detach => "detach",
             Operation::Abandon => "abandon",
@@ -445,7 +549,7 @@ impl CloseDialog {
     }
 
     /// Build description spans for an operation. Dynamic names are italic.
-    fn op_desc_spans(&self, op: &Operation, base_style: Style) -> Vec<Span<'_>> {
+    fn op_desc_spans(&self, op: Operation, base_style: Style) -> Vec<Span<'_>> {
         let source = self.workspace_name.as_str();
         let target = self
             .selected_target()
@@ -482,7 +586,7 @@ impl CloseDialog {
             Operation::Rebase => {
                 vec![s(" rebase "), name(source), s(" onto "), name(target)]
             }
-            Operation::MergeSquash => {
+            Operation::Squash => {
                 vec![
                     s(" squash "),
                     name(source),
@@ -522,7 +626,7 @@ impl CloseDialog {
                     name(source),
                 ]
             }
-            Operation::MergeSquashClose => {
+            Operation::SquashClose => {
                 vec![
                     s(" squash "),
                     name(source),
@@ -547,15 +651,13 @@ impl CloseDialog {
         }
     }
 
-    fn op_diagram(op: &Operation, close_mode: Option<&SyncMode>) -> Option<Diagram> {
+    fn op_diagram(op: Operation, close_mode: Option<&SyncMode>) -> Option<Diagram> {
         match op {
             Operation::Merge | Operation::MergeAbandonOld => Some(Diagram::Merge),
             Operation::Rebase => Some(Diagram::Rebase),
-            Operation::MergeSquash => Some(Diagram::MergeSquash),
+            Operation::Squash => Some(Diagram::Squash),
             Operation::AdaptiveMerge => match close_mode {
-                Some(SyncMode::SourceOnly) | Some(SyncMode::TargetOnly) => {
-                    Some(Diagram::FastForward)
-                }
+                Some(SyncMode::SourceOnly | SyncMode::TargetOnly) => Some(Diagram::FastForward),
                 Some(SyncMode::Diverged) => Some(Diagram::Merge),
                 _ => None,
             },
@@ -568,14 +670,14 @@ impl CloseDialog {
                 _ => None,
             },
             Operation::MergeClose => Some(Diagram::MergeClose),
-            Operation::MergeSquashClose => Some(Diagram::MergeSquashClose),
+            Operation::SquashClose => Some(Diagram::SquashClose),
             Operation::FastForwardTargetClose => Some(Diagram::FastForwardTargetClose),
             Operation::Detach => Some(Diagram::Detach),
             Operation::Abandon => Some(Diagram::Abandon),
         }
     }
 
-    fn op_key(op: &Operation, index: usize) -> String {
+    fn op_key(op: Operation, index: usize) -> String {
         match op {
             Operation::AdaptiveMerge | Operation::AdaptiveClose => "a".to_string(),
             Operation::Detach => "d".to_string(),
@@ -585,7 +687,7 @@ impl CloseDialog {
     }
 
     /// Build the list of jj commands that will be executed for a given operation (styled for display).
-    pub(crate) fn planned_commands(&self, operation: &Operation) -> Vec<Line<'static>> {
+    pub(crate) fn planned_commands(&self, operation: Operation) -> Vec<Line<'static>> {
         use super::cmd_spans::{lit, quoted_msg, rev};
 
         let name = &self.workspace_name;
@@ -633,14 +735,10 @@ impl CloseDialog {
                 }
             }
             Operation::AdaptiveMerge => {
-                let mode = self.close_info.as_ref().map(|i| &i.mode);
-                let resolved = match mode {
-                    Some(SyncMode::SourceOnly) => Operation::FastForwardTarget,
-                    Some(SyncMode::TargetOnly) => Operation::FastForwardSource,
-                    Some(SyncMode::Diverged) => Operation::Merge,
-                    _ => return cmds,
+                let Some(resolved) = self.resolve_operation(Operation::AdaptiveMerge) else {
+                    return cmds;
                 };
-                return self.planned_commands(&resolved);
+                return self.planned_commands(resolved);
             }
             Operation::FastForwardTarget => {
                 if let Some(info) = &self.close_info {
@@ -753,7 +851,7 @@ impl CloseDialog {
                     }
                 }
             }
-            Operation::MergeSquash => {
+            Operation::Squash => {
                 if let Some(info) = &self.close_info {
                     let src_eff = self.shortest(&info.src_effective_head);
                     let tgt_eff = self.shortest(&info.tgt_effective_head);
@@ -794,13 +892,10 @@ impl CloseDialog {
                 }
             }
             Operation::AdaptiveClose => {
-                let mode = self.close_info.as_ref().map(|i| &i.mode);
-                let resolved = match mode {
-                    Some(SyncMode::SourceOnly) => Operation::FastForwardTargetClose,
-                    Some(SyncMode::Diverged) => Operation::MergeClose,
-                    _ => return cmds,
+                let Some(resolved) = self.resolve_operation(Operation::AdaptiveClose) else {
+                    return cmds;
                 };
-                return self.planned_commands(&resolved);
+                return self.planned_commands(resolved);
             }
             Operation::MergeClose => {
                 if let Some(info) = &self.close_info {
@@ -820,7 +915,7 @@ impl CloseDialog {
                     ]));
                 }
             }
-            Operation::MergeSquashClose => {
+            Operation::SquashClose => {
                 if let Some(info) = &self.close_info {
                     let src_eff = self.shortest(&info.src_effective_head);
                     let tgt_eff = self.shortest(&info.tgt_effective_head);
@@ -887,72 +982,15 @@ impl CloseDialog {
             }
         }
 
-        // Singular bookmark auto-advance.
-        // Source bookmark.
-        if let Some(bm) = &self.singular_bookmark {
-            match operation {
-                Operation::Abandon => {
-                    cmds.push(Line::from(vec![lit(&format!(
-                        "jj bookmark delete -- {bm}"
-                    ))]));
-                }
-                Operation::Detach
-                | Operation::MergeClose
-                | Operation::MergeSquashClose
-                | Operation::FastForwardTargetClose => {
-                    if let Some(info) = &self.close_info {
-                        let target = self.shortest(&info.src_effective_head);
-                        cmds.push(Line::from(vec![
-                            lit("jj bookmark set --allow-backwards --revision "),
-                            rev(target),
-                            lit(&format!(" -- {bm}")),
-                        ]));
-                    }
-                }
-                Operation::FastForwardTarget
-                | Operation::FastForwardSource
-                | Operation::Merge
-                | Operation::MergeAbandonOld
-                | Operation::Rebase
-                | Operation::MergeSquash => {
-                    let escaped = jujutsu::escape_revset_string(name);
-                    cmds.push(Line::from(vec![
-                        lit("jj bookmark set --allow-backwards --revision "),
-                        rev(&format!("\"{escaped}\"@")),
-                        lit(&format!(" -- {bm}")),
-                    ]));
-                }
-                Operation::AdaptiveMerge | Operation::AdaptiveClose => {}
-            }
-        }
-        // Target bookmark — advances when the target gets a new head.
-        if let Some(bm) = &self.target_singular_bookmark {
-            match operation {
-                Operation::MergeClose
-                | Operation::MergeSquashClose
-                | Operation::FastForwardTargetClose => {
-                    let escaped = jujutsu::escape_revset_string(target_name);
-                    cmds.push(Line::from(vec![
-                        lit("jj bookmark set --allow-backwards --revision "),
-                        rev(&format!("\"{escaped}\"@")),
-                        lit(&format!(" -- {bm}")),
-                    ]));
-                }
-                Operation::FastForwardTarget
-                | Operation::FastForwardSource
-                | Operation::Merge
-                | Operation::MergeAbandonOld
-                | Operation::Rebase
-                | Operation::MergeSquash => {
-                    let escaped = jujutsu::escape_revset_string(target_name);
-                    cmds.push(Line::from(vec![
-                        lit("jj bookmark set --allow-backwards --revision "),
-                        rev(&format!("\"{escaped}\"@")),
-                        lit(&format!(" -- {bm}")),
-                    ]));
-                }
-                _ => {}
-            }
+        // Singular bookmark placements, rendered from the plan execution
+        // consumes. Printing `"<ws>"@` here would be wrong for most operations: the
+        // workspace's *actual* head, which after an operation is the trivial
+        // step-forward revision ji just created, not where the bookmark lands.
+        if let Some(plan) = self.bookmark_plan(operation) {
+            cmds.extend(dialog_common::bookmark_plan_commands(
+                plan,
+                &self.shortest_ids,
+            ));
         }
 
         // Manual bookmark action commands (close only, before file deletion).
@@ -961,7 +999,7 @@ impl CloseDialog {
                 BookmarkAction::Advance => {
                     for bm in &self.bookmarks {
                         cmds.push(Line::from(vec![
-                            lit("jj bookmark set --allow-backwards --revision "),
+                            lit("jj bookmark set --revision "),
                             rev(target_id),
                             lit(&format!(" -- {bm}")),
                         ]));
@@ -982,12 +1020,13 @@ impl CloseDialog {
             && self.delete_files
             && !self.workspace_path.as_os_str().is_empty()
         {
-            let escaped_path = self
-                .workspace_path
-                .display()
-                .to_string()
-                .replace('\'', "'\\''");
-            cmds.push(Line::from(vec![lit(&format!("rm -rf '{escaped_path}'"))]));
+            // Display notation, not a command: ji removes the directory
+            // itself. `rm -rf` read as something ji shells out to, which it
+            // never has.
+            cmds.push(Line::from(vec![lit(&format!(
+                "remove directory {}",
+                self.workspace_path.display()
+            ))]));
         }
 
         cmds
@@ -1015,16 +1054,22 @@ impl CloseDialog {
         let all_ops = self.all_operations();
         let cmds = all_ops
             .get(self.selected_index)
-            .map(|op| self.planned_commands(op))
+            .map(|op| self.planned_commands(*op))
             .unwrap_or_default();
         // Reserve space for: help box (3) + command lines + info
         let cmd_lines = cmds.len() as u16;
         let info = all_ops.get(self.selected_index).and_then(|op| {
             let cm = self.close_info.as_ref().map(|i| &i.mode);
-            Self::op_diagram(op, cm).map(|d| d.info())
+            Self::op_diagram(*op, cm).map(|d| d.info())
         });
         let bottom_h = dialog_common::bottom_section_height(cmd_lines, info.as_ref(), inner.width);
-        let top_h = inner.height.saturating_sub(bottom_h);
+        // Notices, including a stale refusal's two rows, take priority over
+        // the preview when the pane is short.
+        let top_h = inner
+            .height
+            .saturating_sub(bottom_h)
+            .max(self.notice.len() as u16)
+            .min(inner.height);
 
         let mut layout = DialogLayout::new(inner, top_h);
 
@@ -1066,7 +1111,10 @@ impl CloseDialog {
                             format!(" {} ", dialog_common::short(&rev.change_id)),
                             Style::default().fg(Color::Yellow),
                         ),
-                        Span::styled(&rev.description, Style::default().dim()),
+                        Span::styled(
+                            crate::text_utils::description_first_line(&rev.description),
+                            Style::default().dim(),
+                        ),
                     ],
                 );
             }
@@ -1146,7 +1194,7 @@ impl CloseDialog {
                     layout.skip(1);
                 }
                 let selected = i == self.selected_index;
-                let key = Self::op_key(op, num_idx);
+                let key = Self::op_key(*op, num_idx);
                 if !matches!(
                     op,
                     Operation::AdaptiveMerge
@@ -1156,7 +1204,7 @@ impl CloseDialog {
                 ) {
                     num_idx += 1;
                 }
-                let label = Self::op_label(op);
+                let label = Self::op_label(*op);
                 let label_w = 13;
                 let (prefix, key_style, label_style, desc_style) = if selected {
                     (
@@ -1177,7 +1225,7 @@ impl CloseDialog {
                     Span::styled(format!("{prefix}{key}"), key_style),
                     Span::styled(format!("  {label:<label_w$}"), label_style),
                 ];
-                spans.extend(self.op_desc_spans(op, desc_style));
+                spans.extend(self.op_desc_spans(*op, desc_style));
                 layout.draw_line(frame, &spans);
             }
         }
@@ -1215,34 +1263,142 @@ impl CloseDialog {
 
         layout.gap();
 
-        // Help box (cancel / accept)
-        let accept_style = if all_ops.is_empty() {
-            Style::default().dim()
-        } else {
-            Style::default().fg(Color::Green).bold()
-        };
-        layout.draw_help_box(
-            frame,
-            &[
-                HelpBinding {
-                    key: "Esc",
-                    label: "cancel",
-                    style: Style::default().bold(),
-                },
-                HelpBinding {
-                    key: "y/Enter",
-                    label: "accept",
-                    style: accept_style,
-                },
-                HelpBinding {
-                    key: "c",
-                    label: "copy",
-                    style: Style::default().bold(),
-                },
-            ],
-        );
+        layout.draw_help_box(frame, &self.footer());
 
         // --- BOTTOM: command preview + info diagram ---
         dialog_common::draw_command_preview(frame, inner, layout.y_offset(), &cmds, info.as_ref());
+    }
+}
+
+/// Close and Transfer's main key: red while the Abandon method is selected,
+/// since nothing else marks it, and available only when an operation is.
+/// The toggles that delete (`delete files [on]`, `bookmarks [delete]`) are red
+/// themselves, so they leave it green.
+fn accept_key(selected: Option<Operation>, any_operation: bool) -> FooterKey<'static> {
+    let key = if selected == Some(Operation::Abandon) {
+        FooterKey::destroy("y/Enter", "accept")
+    } else {
+        FooterKey::proceed("y/Enter", "accept")
+    };
+    key.available(any_operation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::dialog_common::KeyRole;
+    use ratatui::backend::TestBackend;
+
+    /// The workspace list's rendering: the first line, with control characters
+    /// made visible rather than silently dropped by the terminal backend.
+    #[test]
+    fn a_revision_description_renders_its_first_line_escaped() {
+        // The dialog spawns jj (shortest ids), so the context needs the exact
+        // environment: an inherited one would run jj from the test's cwd.
+        let env = ji_test_support::TestEnv::new();
+        let (root, linked) = crate::workspace_link::test_support::repo_tree(env.path(), 1);
+        let ctx = RepoContext::anchor_between_with_env(
+            &linked[0],
+            &root,
+            crate::jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+        )
+        .unwrap();
+        let dialog = CloseDialog::new(
+            "ws0".into(),
+            linked[0].clone(),
+            vec![RevisionInfo {
+                change_id: "abcdefghijkl".into(),
+                description: "first\u{1e}sep\u{1b}[31m\nsecond line".into(),
+            }],
+            DialogIntent::Close,
+            vec![],
+            0,
+            ctx,
+            vec![],
+            String::new(),
+            "repo".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|frame| dialog.draw(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(r"first\u{1e}sep\u{1b}[31m")),
+            "{rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("second line")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn the_accept_key_is_red_only_for_abandon() {
+        for op in [
+            Operation::Detach,
+            Operation::AdaptiveClose,
+            Operation::Merge,
+        ] {
+            assert_eq!(accept_key(Some(op), true).role, KeyRole::Proceed, "{op:?}");
+        }
+        let abandon = accept_key(Some(Operation::Abandon), true);
+        assert_eq!(abandon.role, KeyRole::Destroy);
+        assert!(abandon.available);
+        assert!(!accept_key(None, false).available);
+    }
+
+    #[test]
+    fn close_footer_is_red_only_for_abandon() {
+        let env = ji_test_support::TestEnv::new();
+        let (root, linked) = crate::workspace_link::test_support::repo_tree(env.path(), 1);
+        let ctx = RepoContext::anchor_between_with_env(
+            &linked[0],
+            &root,
+            crate::jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+        )
+        .unwrap();
+        // Abandon is offered only for a source with revisions of its own.
+        let mut dialog = CloseDialog::new(
+            "ws0".into(),
+            linked[0].clone(),
+            vec![RevisionInfo {
+                change_id: "abcdefghijkl".into(),
+                description: "work".into(),
+            }],
+            DialogIntent::Close,
+            vec![],
+            0,
+            ctx,
+            vec![],
+            String::new(),
+            "repo".into(),
+        );
+        // The toggles that are red themselves leave the accept key green.
+        dialog.delete_files = true;
+        dialog.bookmark_action = BookmarkAction::Delete;
+        let ops = dialog.all_operations();
+        let abandon = ops
+            .iter()
+            .position(|op| *op == Operation::Abandon)
+            .expect("Close offers Abandon");
+        let other = ops
+            .iter()
+            .position(|op| *op != Operation::Abandon)
+            .expect("Close offers another method");
+        dialog.selected_index = other;
+        let footer = dialog.footer();
+        assert_eq!(footer.text(), "  y/Enter  accept   c  copy   Esc  cancel");
+        assert_eq!(footer.main().role, KeyRole::Proceed);
+        dialog.selected_index = abandon;
+        assert_eq!(dialog.footer().main().role, KeyRole::Destroy);
     }
 }

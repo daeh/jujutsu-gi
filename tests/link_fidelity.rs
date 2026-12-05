@@ -17,87 +17,18 @@
 //! programmatically set FinderInfo xattr. Corruption is xattr loss, so
 //! nothing here needs Finder or resolvable bookmark data.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use tempfile::TempDir;
 
 use ji::commands;
 use ji::commands::types::{BookmarkAction, CloseMethod, CloseTransferResult, TransferMethod};
 use ji::config::Config;
-use ji::finder_xattrs::{BOOKMARK_MAGIC, FINDER_INFO_XATTR, finder_info_marks_alias, get_xattr};
+use ji::finder_xattrs::{
+    BOOKMARK_MAGIC, FINDER_INFO_XATTR, RESOURCE_FORK_XATTR, finder_info_marks_alias, get_xattr,
+};
 
-// ---------------------------------------------------------------------------
-// Test harness (per-binary inline harness, mirroring tests/jj_integration.rs)
-// ---------------------------------------------------------------------------
-
-struct TestRepo {
-    dir: TempDir,
-    root: PathBuf,
-}
-
-impl TestRepo {
-    /// Create a jj repo at {tmp}/repo/main
-    fn new() -> Self {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let root = dir.path().join("repo").join("main");
-        std::fs::create_dir_all(&root).unwrap();
-
-        jj(&root, &["git", "init"]);
-        jj(&root, &["config", "set", "--repo", "user.name", "Test"]);
-        jj(&root, &["config", "set", "--repo", "user.email", "t@t.com"]);
-
-        Self { dir, root }
-    }
-
-    fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn tmp(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn change_id(&self, revset: &str) -> String {
-        jj_r(
-            &self.root,
-            &["log", "--no-graph", "-r", revset, "-T", "change_id"],
-        )
-    }
-}
-
-fn jj(cwd: &Path, args: &[&str]) -> String {
-    let output = Command::new("jj")
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run jj {}: {e}", args.join(" ")));
-    assert!(
-        output.status.success(),
-        "jj {} failed:\nstdout: {}\nstderr: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
-fn jj_r(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("jj")
-        .arg("-R")
-        .arg(repo)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run jj {}: {e}", args.join(" ")));
-    assert!(
-        output.status.success(),
-        "jj -R {} {} failed:\nstdout: {}\nstderr: {}",
-        repo.display(),
-        args.join(" "),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
+mod common;
+use common::TestRepo;
 
 // ---------------------------------------------------------------------------
 // Alias fixtures
@@ -194,6 +125,27 @@ fn ji_create(repo: &TestRepo, config: &Config, name: &str) -> commands::types::C
     ji_create_at(repo, config, name, "@")
 }
 
+/// The plan an approved repository hands to creation.
+///
+/// Built through the real gate — approve every configured template, then let
+/// `gate` prove the batch — so the tests exercise the same construction path
+/// production does. Leaked because `CreateParams` borrows it and the helpers
+/// below build params inline; a few bytes per test process is not worth
+/// threading an owner through every call site.
+fn approved_plan(config: &Config) -> &'static ji::approvals::ApprovedHookPlan {
+    use ji::approvals::{Approvals, Gate, configured_hooks, gate};
+    let mut store = Approvals::default();
+    store.approve(
+        "test-identity",
+        configured_hooks(config).into_iter().map(|c| c.template),
+    );
+    let plan = match gate(config, "test-identity", &store) {
+        Gate::Approved(plan) => plan,
+        Gate::NeedsApproval { .. } => unreachable!("everything configured was just approved"),
+    };
+    Box::leak(Box::new(plan))
+}
+
 fn ji_create_at(
     repo: &TestRepo,
     config: &Config,
@@ -201,23 +153,29 @@ fn ji_create_at(
     revision: &str,
 ) -> commands::types::CreateResult {
     let ws_path = repo.tmp().join(name);
-    commands::create::create(
-        repo.root(),
+    let msg = format!("{name} start");
+    let ctx = repo.ctx();
+    commands::create::create(&commands::create::CreateParams {
+        ctx: &ctx,
         config,
-        "repo",
-        name,
+        repo_name: "repo",
+        bookmark: name,
         revision,
-        repo.root(),
-        &ws_path,
-        &format!("{name} start"),
-        false,
-    )
+        entry_ws_root: repo.root(),
+        source_ws_root: repo.root(),
+        ws_path: &ws_path,
+        msg: &msg,
+        hooks: approved_plan(config),
+        quiet: false,
+        source_expect: None,
+    })
     .expect("ji create")
 }
 
 fn merge_close(repo: &TestRepo, ws_name: &str, ws_path: &Path) -> CloseTransferResult {
+    let ctx = repo.ctx();
     let params = commands::close::CloseParams {
-        repo_root: repo.root(),
+        ctx: &ctx,
         source_name: ws_name,
         source_path: ws_path,
         target_name: "default",
@@ -237,8 +195,9 @@ fn merge_close(repo: &TestRepo, ws_name: &str, ws_path: &Path) -> CloseTransferR
 }
 
 fn transfer_ff_to(repo: &TestRepo, ws_name: &str, ws_path: &Path) -> CloseTransferResult {
+    let ctx = repo.ctx();
     let params = commands::transfer::TransferParams {
-        repo_root: repo.root(),
+        ctx: &ctx,
         source_name: "default",
         source_path: repo.root(),
         target_name: ws_name,
@@ -263,7 +222,7 @@ fn symlink_survives_workspace_create() {
     let repo = TestRepo::new();
     std::fs::write(repo.root().join("target.txt"), "the target").unwrap();
     std::os::unix::fs::symlink("target.txt", repo.root().join("link-sym")).unwrap();
-    jj(repo.root(), &["describe", "-m", "with symlink"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with symlink"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
 
@@ -275,7 +234,7 @@ fn symlink_survives_workspace_create() {
     );
     assert_eq!(
         std::fs::read_link(&ws_link).unwrap(),
-        PathBuf::from("target.txt")
+        std::path::PathBuf::from("target.txt")
     );
 }
 
@@ -289,7 +248,7 @@ fn alias_finder_info_survives_workspace_create() {
     );
     let repo = TestRepo::new();
     write_synthetic_alias(&repo.root().join("link.alias"), b"points-somewhere");
-    jj(repo.root(), &["describe", "-m", "with alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with alias"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
 
@@ -310,7 +269,7 @@ fn retargeted_alias_survives_merge_close() {
     let repo = TestRepo::new();
     let default_alias = repo.root().join("link.alias");
     write_synthetic_alias(&default_alias, b"old-target");
-    jj(repo.root(), &["describe", "-m", "with alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with alias"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
     let ws_alias = result.workspace_path.join("link.alias");
@@ -319,7 +278,7 @@ fn retargeted_alias_survives_merge_close() {
     // the content-independent flag-restore rule (no exact-content candidate).
     std::fs::write(&ws_alias, bookmark_content(b"new-target")).unwrap();
     strip_finder_info(&ws_alias);
-    jj(
+    repo.jj_at(
         &result.workspace_path,
         &["describe", "-m", "retarget alias"],
     );
@@ -340,11 +299,11 @@ fn retargeted_alias_survives_merge_close() {
 fn new_alias_created_in_workspace_reaches_target_on_close() {
     let repo = TestRepo::new();
     std::fs::write(repo.root().join("base.txt"), "base").unwrap();
-    jj(repo.root(), &["describe", "-m", "base"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "base"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
     write_synthetic_alias(&result.workspace_path.join("fresh.alias"), b"born-in-ws");
-    jj(&result.workspace_path, &["describe", "-m", "add alias"]);
+    repo.jj_at(&result.workspace_path, &["describe", "-m", "add alias"]);
 
     merge_close(&repo, "feat", &result.workspace_path);
 
@@ -363,14 +322,14 @@ fn alias_changed_in_default_survives_transfer_to_workspace() {
     let repo = TestRepo::new();
     let default_alias = repo.root().join("link.alias");
     write_synthetic_alias(&default_alias, b"old-target");
-    jj(repo.root(), &["describe", "-m", "with alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with alias"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
 
     // Retarget in default@ after workspace creation (in-place write keeps
     // default's own xattr; jj sees only the content change).
     std::fs::write(&default_alias, bookmark_content(b"new-target")).unwrap();
-    jj(repo.root(), &["describe", "-m", "retarget in default"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "retarget in default"]);
 
     transfer_ff_to(&repo, "feat", &result.workspace_path);
 
@@ -391,7 +350,7 @@ fn plain_file_replacing_alias_does_not_gain_alias_flag() {
     let repo = TestRepo::new();
     let default_alias = repo.root().join("link.alias");
     write_synthetic_alias(&default_alias, b"old-target");
-    jj(repo.root(), &["describe", "-m", "with alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with alias"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
     let ws_file = result.workspace_path.join("link.alias");
@@ -399,7 +358,7 @@ fn plain_file_replacing_alias_does_not_gain_alias_flag() {
     // inherited xattr, matching how a user would author a plain replacement.
     std::fs::remove_file(&ws_file).unwrap();
     std::fs::write(&ws_file, "plain text now").unwrap();
-    jj(
+    repo.jj_at(
         &result.workspace_path,
         &["describe", "-m", "replace alias with text"],
     );
@@ -418,7 +377,7 @@ fn hard_link_content_survives_create() {
     let repo = TestRepo::new();
     std::fs::write(repo.root().join("a.sh"), "#!/bin/sh\necho linked\n").unwrap();
     std::fs::hard_link(repo.root().join("a.sh"), repo.root().join("b.sh")).unwrap();
-    jj(repo.root(), &["describe", "-m", "with hard link"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with hard link"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
 
@@ -438,20 +397,142 @@ fn broken_hard_link_warns_on_create() {
     let repo = TestRepo::new();
     std::fs::write(repo.root().join("a.sh"), "#!/bin/sh\necho linked\n").unwrap();
     std::fs::hard_link(repo.root().join("a.sh"), repo.root().join("b.sh")).unwrap();
-    jj(repo.root(), &["describe", "-m", "with hard link"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with hard link"]);
 
     let result = ji_create(&repo, &Config::default(), "feat");
 
-    for name in ["a.sh", "b.sh"] {
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| w.contains("hard link broken") && w.contains(name)),
-            "expected a broken-hard-link warning for {name}, got: {:?}",
-            result.warnings
-        );
+    // One warning for the pair, naming each file on its own line.
+    assert_eq!(
+        warnings_starting(&result, "hard link broken:"),
+        [
+            "hard link broken: 2 files in feat are now independent files (jj cannot represent hard \
+          links):\n  a.sh\n  b.sh"
+        ],
+        "got: {:?}",
+        result.warnings
+    );
+}
+
+/// The warnings of `result` that start with `prefix`, in order.
+fn warnings_starting(result: &commands::types::CreateResult, prefix: &str) -> Vec<String> {
+    result
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+/// What ji reports when the source's copy of `link.alias` had already lost its
+/// alias flag before `ji new` ran. Without the TUI's expectation, creation
+/// names the source workspace by its role, as its other source warnings do.
+const STRIPPED_LINK_ALIAS: &str = "finder alias: feat:link.alias has bookmark data but no alias \
+                                   flag; the copy in source was already stripped, so there was \
+                                   none to restore (see docs/xattrs.md)";
+
+/// The source's copy of an alias had already lost its flag, to some earlier jj
+/// rewrite. Creation cannot restore a flag the source does not have, and the
+/// warning says that copy was already stripped rather than calling the flag
+/// lost by this operation.
+#[test]
+fn alias_already_stripped_in_source_warns_on_create() {
+    let repo = TestRepo::new();
+    let alias = repo.root().join("link.alias");
+    std::fs::write(&alias, bookmark_content(b"points-somewhere")).unwrap();
+    repo.jj_at(repo.root(), &["describe", "-m", "with a stripped alias"]);
+
+    let result = ji_create(&repo, &Config::default(), "feat");
+
+    assert_no_alias_flag(&result.workspace_path.join("link.alias"));
+    assert_eq!(
+        warnings_starting(&result, "finder alias:"),
+        [STRIPPED_LINK_ALIAS],
+        "got: {:?}",
+        result.warnings
+    );
+}
+
+/// The source's copy kept other FinderInfo (a label) but not the alias flag.
+/// Creation restores that FinderInfo byte for byte and still warns, because
+/// the copy is an alias Finder will not resolve.
+#[test]
+fn flagless_finder_info_is_restored_and_warned_on_create() {
+    let repo = TestRepo::new();
+    let alias = repo.root().join("link.alias");
+    std::fs::write(&alias, bookmark_content(b"points-somewhere")).unwrap();
+    let mut labeled = alias_finder_info();
+    labeled[8] = 0;
+    labeled[9] = 0x0e;
+    ji::finder_xattrs::set_xattr(&alias, FINDER_INFO_XATTR, &labeled).unwrap();
+    repo.jj_at(
+        repo.root(),
+        &["describe", "-m", "with a labeled stripped alias"],
+    );
+
+    let result = ji_create(&repo, &Config::default(), "feat");
+
+    assert_eq!(
+        get_xattr(&result.workspace_path.join("link.alias"), FINDER_INFO_XATTR).unwrap(),
+        Some(labeled.to_vec()),
+        "the label comes back"
+    );
+    assert_eq!(
+        warnings_starting(&result, "finder alias:"),
+        [STRIPPED_LINK_ALIAS],
+        "got: {:?}",
+        result.warnings
+    );
+}
+
+/// The same with a copy that kept only a resource fork.
+#[test]
+fn fork_only_bookmark_is_restored_and_warned_on_create() {
+    let repo = TestRepo::new();
+    let alias = repo.root().join("link.alias");
+    std::fs::write(&alias, bookmark_content(b"points-somewhere")).unwrap();
+    ji::finder_xattrs::set_xattr(&alias, RESOURCE_FORK_XATTR, b"a fork").unwrap();
+    repo.jj_at(
+        repo.root(),
+        &["describe", "-m", "with a fork-only stripped alias"],
+    );
+
+    let result = ji_create(&repo, &Config::default(), "feat");
+
+    assert_eq!(
+        std::fs::read(result.workspace_path.join("link.alias/..namedfork/rsrc")).unwrap(),
+        b"a fork",
+        "the fork comes back"
+    );
+    assert_eq!(
+        warnings_starting(&result, "finder alias:"),
+        [STRIPPED_LINK_ALIAS],
+        "got: {:?}",
+        result.warnings
+    );
+}
+
+/// Several aliases one workspace cannot restore are one warning: the count,
+/// then each path on its own line.
+#[test]
+fn unrestorable_aliases_in_one_workspace_are_one_warning() {
+    let repo = TestRepo::new();
+    for name in ["b.alias", "a.alias", "c.alias"] {
+        std::fs::write(repo.root().join(name), bookmark_content(name.as_bytes())).unwrap();
     }
+    repo.jj_at(repo.root(), &["describe", "-m", "with stripped aliases"]);
+
+    let result = ji_create(&repo, &Config::default(), "feat");
+
+    assert_eq!(
+        warnings_starting(&result, "finder alias:"),
+        [
+            "finder alias: 3 files in feat have bookmark data but no alias flag; their copies in \
+          source were already stripped, so there was none to restore (see \
+          docs/xattrs.md):\n  a.alias\n  b.alias\n  c.alias"
+        ],
+        "got: {:?}",
+        result.warnings
+    );
 }
 
 /// Documented limitation: xattrs exist only on disk. An alias that lives
@@ -462,12 +543,12 @@ fn broken_hard_link_warns_on_create() {
 fn alias_without_disk_oracle_warns_on_create() {
     let repo = TestRepo::new();
     write_synthetic_alias(&repo.root().join("link.alias"), b"points-somewhere");
-    jj(repo.root(), &["describe", "-m", "with alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with alias"]);
     let r1 = repo.change_id("@");
 
-    jj(repo.root(), &["new", "-m", "remove alias"]);
+    repo.jj_at(repo.root(), &["new", "-m", "remove alias"]);
     std::fs::remove_file(repo.root().join("link.alias")).unwrap();
-    jj(repo.root(), &["describe", "-m", "remove alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "remove alias"]);
 
     let result = ji_create_at(&repo, &Config::default(), "feat", &r1);
 
@@ -494,7 +575,7 @@ fn alias_without_disk_oracle_warns_on_create() {
 fn fixup_disabled_by_config_still_warns() {
     let repo = TestRepo::new();
     write_synthetic_alias(&repo.root().join("link.alias"), b"points-somewhere");
-    jj(repo.root(), &["describe", "-m", "with alias"]);
+    repo.jj_at(repo.root(), &["describe", "-m", "with alias"]);
 
     let config = Config {
         preserve_finder_xattrs: false,

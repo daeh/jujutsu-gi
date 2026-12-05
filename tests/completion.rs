@@ -1,14 +1,14 @@
 //! Binary-level integration tests for dynamic workspace completion.
 //!
-//! Each test invokes the real `ji` binary through one of clap_complete's shell
+//! Each test invokes the real `ji` binary through one of `clap_complete`'s shell
 //! protocols from an isolated temporary jj repository. This deliberately
 //! asserts candidate output in addition to exit status because completion is
 //! fail-soft: a lookup regression can otherwise return success with no output.
 
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use tempfile::TempDir;
+mod common;
+use common::TestRepo;
 
 const EXPECTED_WORKSPACES: [&str; 4] = ["alpha", "beta", "default", "gamma"];
 
@@ -79,39 +79,24 @@ impl Shell {
     }
 }
 
+/// The completion fixture: a repository with three linked workspaces, which is
+/// what `ji switch` completion has to enumerate.
 struct CompletionRepo {
-    tmp: TempDir,
-    home: PathBuf,
-    root: PathBuf,
+    base: TestRepo,
 }
 
 impl CompletionRepo {
     fn new() -> Self {
-        let tmp = TempDir::new().expect("create completion fixture directory");
-        let home = tmp.path().join("home");
-        let root = tmp.path().join("repo");
-        std::fs::create_dir_all(home.join(".config")).expect("create isolated config directory");
-        std::fs::create_dir_all(&root).expect("create fixture repository directory");
-
-        let repo = Self { tmp, home, root };
-        repo.jj(&["git", "init"]);
-        repo.jj(&["config", "set", "--repo", "user.name", "Completion Test"]);
-        repo.jj(&[
-            "config",
-            "set",
-            "--repo",
-            "user.email",
-            "completion@example.com",
-        ]);
-        std::fs::write(repo.root.join("README"), "completion fixture\n")
+        let base = TestRepo::with_layout(common::LAYOUT_FLAT);
+        std::fs::write(base.root().join("README"), "completion fixture\n")
             .expect("write fixture file");
-        repo.jj(&["describe", "--message", "fixture root"]);
+        base.jj(&["describe", "--message", "fixture root"]);
 
         for name in ["alpha", "beta", "gamma"] {
-            let workspace = repo.tmp.path().join(name);
+            let workspace = base.tmp().join(name);
             let workspace = workspace.to_str().expect("workspace path is valid UTF-8");
             let message = format!("{name} fixture");
-            repo.jj(&[
+            base.jj(&[
                 "workspace",
                 "add",
                 workspace,
@@ -124,28 +109,22 @@ impl CompletionRepo {
             ]);
         }
 
-        repo
-    }
-
-    fn jj(&self, args: &[&str]) {
-        let mut command = Command::new("jj");
-        self.configure_env(&mut command);
-        let output = command
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap_or_else(|error| panic!("failed to run jj {args:?}: {error}"));
-        assert!(
-            output.status.success(),
-            "jj {args:?} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        Self { base }
     }
 
     fn complete(&self, shell: Shell) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ji"));
-        self.configure_env(&mut command);
+        self.complete_from(None, shell)
+    }
+
+    /// `complete`, run from `cwd` when given (the fixture root otherwise).
+    fn complete_from(&self, cwd: Option<&std::path::Path>, shell: Shell) -> Output {
+        let mut command = self.base.ji();
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        // The recipe carries none of these, but clearing them is the property
+        // under test: completion must be driven by what `shell.configure` sets,
+        // not by whatever the developer's terminal left behind.
         for variable in [
             "COMPLETE",
             "_CLAP_COMPLETE_INDEX",
@@ -162,14 +141,6 @@ impl CompletionRepo {
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|error| panic!("failed to run {} completion: {error}", shell.name()))
-    }
-
-    fn configure_env(&self, command: &mut Command) {
-        command
-            .current_dir(&self.root)
-            .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env_remove("JJ_CONFIG");
     }
 }
 
@@ -212,4 +183,57 @@ fn bash_switch_completion_lists_fixture_workspaces() {
 #[test]
 fn fish_switch_completion_lists_fixture_workspaces() {
     assert_switch_completion(Shell::Fish);
+}
+
+/// `(name, help)` for each fish candidate, run from `cwd`.
+fn fish_candidates_from(repo: &CompletionRepo, cwd: &std::path::Path) -> Vec<(String, String)> {
+    let output = repo.complete_from(Some(cwd), Shell::Fish);
+    assert!(output.status.success(), "completion failed: {output:?}");
+    String::from_utf8(output.stdout)
+        .expect("completion stdout is UTF-8")
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (name, help) = line.split_once('\t').expect("fish candidate has help");
+            (name.to_string(), help.to_string())
+        })
+        .collect()
+}
+
+/// jj names the current workspace itself, so a workspace whose directory moved
+/// after `jj workspace add` (its recorded root now missing) is still current,
+/// and it is not listed as orphaned.
+#[test]
+fn completion_marks_a_moved_current_workspace() {
+    let repo = CompletionRepo::new();
+    let moved = repo.base.tmp().join("alpha-moved");
+    std::fs::rename(repo.base.tmp().join("alpha"), &moved).expect("move alpha");
+    let candidates = fish_candidates_from(&repo, &moved);
+    let alpha = candidates
+        .iter()
+        .find(|(name, _)| name == "alpha")
+        .unwrap_or_else(|| panic!("alpha listed: {candidates:?}"));
+    assert!(alpha.1.ends_with("[*]"), "{candidates:?}");
+    assert!(
+        candidates
+            .iter()
+            .filter(|(name, _)| name != "alpha")
+            .all(|(_, help)| !help.contains("[*]")),
+        "{candidates:?}"
+    );
+}
+
+/// Two workspaces on one commit: current is a workspace, not a commit.
+#[test]
+fn completion_marks_only_the_workspace_it_runs_in() {
+    let repo = CompletionRepo::new();
+    let beta = repo.base.tmp().join("beta");
+    repo.base.jj_at(&beta, &["edit", "alpha@"]);
+    let candidates = fish_candidates_from(&repo, &beta);
+    let marked: Vec<&str> = candidates
+        .iter()
+        .filter(|(_, help)| help.ends_with("[*]"))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(marked, ["beta"], "{candidates:?}");
 }

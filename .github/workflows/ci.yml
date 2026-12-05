@@ -24,26 +24,35 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
+        id: toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      # Cache restore BEFORE the `cargo install` steps so cold-run installs
-      # of cargo-deny / cargo-machete are pulled from the cargo registry
-      # cache instead of being re-downloaded every CI run.
+      # Cache restore BEFORE the `cargo install` steps, so a cached
+      # cargo-deny / cargo-machete at the latest version is kept rather than
+      # rebuilt. `bin/` is cached together with `.crates.toml` and
+      # `.crates2.json` (the Cargo book's list): without that install metadata,
+      # `cargo install` treats a restored binary as untracked and refuses to
+      # overwrite it. The key carries the toolchain's cache key: `target` built
+      # by one rustc is not reused by the next.
       - name: Cache cargo registry & target
         uses: actions/cache@v5
         with:
           path: |
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: >-
+            ${{ runner.os }}-cargo-${{ steps.toolchain.outputs.cachekey }}-${{
+            hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-${{ steps.toolchain.outputs.cachekey }}-
 
-      - name: Install jj
+      - name: Install jj and Git
         # `brew update` first: the runner image ships a pinned Homebrew formula
         # snapshot (auto-update off) that can predate the latest jj. Without the
         # refresh, `brew install` pours a stale bottle below the required
@@ -51,22 +60,26 @@ jobs:
         run: |
           brew update
           brew install jj
+          brew install git
           jj --version
+          git --version
 
       - name: Install go-task
         run: brew install go-task
 
       - name: Install cargo-deny
-        run: cargo install --locked --force cargo-deny
+        run: cargo install --locked cargo-deny
 
       - name: Install cargo-machete
-        run: cargo install --locked --force cargo-machete
+        run: cargo install --locked cargo-machete
 
       - name: Build
         run: cargo build --release --locked
 
+      # lint:rs, not lint: the whole-repo lint (Markdown, TOML, YAML, JSON, shell,
+      # fish, Python) is a dev-only task — its tool configs are not published.
       - name: Lint (clippy + fmt-check)
-        run: task lint
+        run: task lint:rs
 
       - name: Test
         run: task test

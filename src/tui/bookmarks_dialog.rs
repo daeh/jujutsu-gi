@@ -1,9 +1,11 @@
-use super::dialog_common;
+use super::dialog_common::{Footer, FooterKey};
+use super::field_view::{FieldStyles, FieldView};
 use super::line_edit::LineEditor;
 use crate::jujutsu::{RevisionInfo, Workspace};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph};
+use std::cell::Cell;
 use std::collections::HashSet;
 
 /// Whether the action bar performs tug or delete.
@@ -12,6 +14,9 @@ pub(crate) enum BookmarkAction {
     Tug,
     Delete,
 }
+
+/// Columns of the popup's field labels (`"  Name:     "`, `"  Revision: "`).
+const POPUP_LABEL_WIDTH: u16 = 12;
 
 #[derive(Clone, Copy, PartialEq)]
 enum PopupField {
@@ -26,6 +31,8 @@ pub(crate) struct NewBookmarkPopup {
     revision_choices: Vec<String>,
     revision_index: Option<usize>,
     active_field: PopupField,
+    /// The focused field's window onto its value, as last drawn.
+    view: Cell<FieldView>,
 }
 
 struct BookmarkEntry {
@@ -34,7 +41,16 @@ struct BookmarkEntry {
     at_head: bool,
 }
 
+/// The workspace a bookmarks dialog was opened on, by name and root: what the
+/// rebuild after a batch re-finds, rather than whatever row is selected then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BookmarksSubject {
+    pub(crate) name: String,
+    pub(crate) root: std::path::PathBuf,
+}
+
 pub(crate) struct BookmarksDialog {
+    subject: BookmarksSubject,
     pub head_id: String,
     entries: Vec<BookmarkEntry>,
     selected: HashSet<usize>,
@@ -47,15 +63,14 @@ pub(crate) struct BookmarksDialog {
 }
 
 impl BookmarksDialog {
-    /// `effective_head` is the non-trivial head for tug operations.
-    /// Pass `None` to fall back to `ws.revisions.first()` (= `@`).
-    pub(crate) fn new(ws: &Workspace, effective_head: Option<String>) -> Self {
-        let head_id = effective_head.unwrap_or_else(|| {
-            ws.revisions
-                .first()
-                .map(|r| r.change_id.clone())
-                .unwrap_or_else(|| ws.change_id.clone())
-        });
+    /// `effective_head` is the non-trivial head for tug operations, and it is
+    /// required. `head_id` is what `BookmarkTug` passes to
+    /// `bookmark_set_exact`, so it selects a bookmark mutation; there is no
+    /// fallback revision, because a wrong guess would move the user's
+    /// bookmarks somewhere they never asked for. Callers refuse instead when
+    /// the head cannot be found.
+    pub(crate) fn new(ws: &Workspace, effective_head: String) -> Self {
+        let head_id = effective_head;
 
         let mut entries = Vec::new();
         for (bm, bm_id) in &ws.bookmarks_at_head {
@@ -81,6 +96,10 @@ impl BookmarksDialog {
         }
 
         Self {
+            subject: BookmarksSubject {
+                name: ws.name.clone(),
+                root: ws.path.clone(),
+            },
             head_id,
             entries,
             selected: HashSet::new(),
@@ -91,6 +110,10 @@ impl BookmarksDialog {
             new_popup: None,
             revisions: ws.revisions.clone(),
         }
+    }
+
+    pub(crate) fn subject(&self) -> &BookmarksSubject {
+        &self.subject
     }
 
     // -- Navigation --
@@ -147,6 +170,20 @@ impl BookmarksDialog {
         } else {
             self.selected = (0..self.entries.len()).collect();
         }
+    }
+
+    /// `y`/`Enter` applies the action to the selected bookmarks: red for
+    /// delete, and dim with nothing selected.
+    pub(crate) fn footer(&self) -> Footer<'static> {
+        let main = match self.action {
+            BookmarkAction::Tug => FooterKey::proceed("y/Enter", "tug"),
+            BookmarkAction::Delete => FooterKey::destroy("y/Enter", "delete"),
+        };
+        Footer::new(vec![
+            main.available(self.has_selection()),
+            FooterKey::secondary("a", "all"),
+            FooterKey::secondary("Esc", "back"),
+        ])
     }
 
     pub(crate) fn has_selection(&self) -> bool {
@@ -250,6 +287,7 @@ impl BookmarksDialog {
             revision_choices,
             revision_index,
             active_field: PopupField::Name,
+            view: Cell::new(FieldView::start()),
         });
     }
 
@@ -257,10 +295,10 @@ impl BookmarksDialog {
         self.new_popup = None;
     }
 
-    /// Returns (bookmark_name, change_id) if valid, None if name is empty.
+    /// Returns (`bookmark_name`, `change_id`) if valid, None if name is empty.
     pub(crate) fn confirm_new_popup(&self) -> Option<(String, String)> {
         let popup = self.new_popup.as_ref()?;
-        if popup.name.trim().is_empty() {
+        if !popup.has_name() {
             return None;
         }
         Some((popup.name.clone(), popup.change_id.clone()))
@@ -273,11 +311,12 @@ impl BookmarksDialog {
                 PopupField::ChangeId => PopupField::Name,
             };
             popup.cursor_pos = popup.active_ref().len();
+            popup.view.set(FieldView::start());
         }
     }
 
     /// Cycle through revision choices by `delta` (+1 = older, -1 = newer).
-    /// Returns the new change_id if cycling occurred.
+    /// Returns the new `change_id` if cycling occurred.
     pub(crate) fn new_popup_cycle_revision(&mut self, delta: isize) -> Option<&str> {
         let popup = self.new_popup.as_mut()?;
         if popup.active_field != PopupField::ChangeId {
@@ -292,6 +331,7 @@ impl BookmarksDialog {
         popup.revision_index = Some(next);
         popup.change_id = popup.revision_choices[next].clone();
         popup.cursor_pos = popup.change_id.len();
+        popup.view.set(FieldView::start());
         Some(&self.new_popup.as_ref().unwrap().change_id)
     }
 
@@ -346,7 +386,7 @@ impl BookmarksDialog {
     // -- Hit testing for mouse --
 
     /// Returns which zone was clicked, if any.
-    /// `area` is the workspace_area passed to draw().
+    /// `area` is the `workspace_area` passed to `draw()`.
     pub(crate) fn hit_test(&self, area: Rect, col: u16, row: u16) -> Option<HitZone> {
         let block = Block::bordered();
         let inner = block.inner(area);
@@ -496,26 +536,8 @@ impl BookmarksDialog {
         let help_block = ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::TOP)
             .border_style(Style::default().dim());
-        let action_label = match self.action {
-            BookmarkAction::Tug => "tug",
-            BookmarkAction::Delete => "delete",
-        };
-        let exec_style = if self.has_selection() {
-            Style::default().bold()
-        } else {
-            Style::default().dim()
-        };
-        let exec_desc_style = Style::default().dim();
-        let help_line = Line::from(vec![
-            Span::styled("  y/Enter", exec_style),
-            Span::styled(format!("  {action_label}   "), exec_desc_style),
-            Span::styled("a", Style::default().bold()),
-            Span::styled("  all   ", Style::default().dim()),
-            Span::styled("Esc", Style::default().bold()),
-            Span::styled("  back", Style::default().dim()),
-        ]);
         frame.render_widget(
-            Paragraph::new(help_line).block(help_block),
+            Paragraph::new(self.footer().line()).block(help_block),
             Rect::new(inner.x, help_y, inner.width, help_height),
         );
 
@@ -525,96 +547,66 @@ impl BookmarksDialog {
         }
     }
 
-    fn draw_new_popup(&self, popup: &NewBookmarkPopup, frame: &mut Frame, area: Rect) {
+    /// The popup's outer area within `area`.
+    fn popup_area(area: Rect) -> Rect {
         let width = 48.min(area.width.saturating_sub(4));
         let height = 8.min(area.height.saturating_sub(2));
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
-        let dialog_area = Rect::new(x, y, width, height);
+        Rect::new(x, y, width, height)
+    }
 
-        frame.render_widget(Clear, dialog_area);
-        let block = Block::bordered()
+    /// The popup's area inside its border, where its rows are drawn.
+    fn popup_inner(area: Rect) -> Rect {
+        Self::popup_block().inner(Self::popup_area(area))
+    }
+
+    fn popup_block() -> Block<'static> {
+        Block::bordered()
             .title(" New Bookmark ")
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan));
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+            .border_style(Style::default().fg(Color::Cyan))
+    }
+
+    fn draw_new_popup(&self, popup: &NewBookmarkPopup, frame: &mut Frame, area: Rect) {
+        let dialog_area = Self::popup_area(area);
+        frame.render_widget(Clear, dialog_area);
+        let inner = Self::popup_inner(area);
+        frame.render_widget(Self::popup_block(), dialog_area);
 
         if inner.height < 4 || inner.width < 20 {
             return;
         }
 
         let label_style = Style::default().dim();
+        let width = usize::from(inner.width.saturating_sub(POPUP_LABEL_WIDTH));
+        let rows = [
+            (PopupField::Name, "  Name:     ", &popup.name, 1),
+            (PopupField::ChangeId, "  Revision: ", &popup.change_id, 3),
+        ];
+        for (field, label, text, row) in rows {
+            let active = popup.active_field == field;
+            let styles = FieldStyles::dialog(active);
+            let value = if active {
+                let caret = Some(popup.cursor_pos);
+                let view = popup.view.get().with_width(width).resolve(text, caret);
+                popup.view.set(view);
+                view.spans(text, caret, None, &styles)
+            } else {
+                FieldView::start()
+                    .with_width(width)
+                    .spans(text, None, None, &styles)
+            };
+            let mut spans = vec![Span::styled(label, label_style)];
+            spans.extend(value);
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(inner.x, inner.y + row, inner.width, 1),
+            );
+        }
 
-        // Name field
-        let name_active = popup.active_field == PopupField::Name;
-        let name_val_style = if name_active {
-            Style::default()
-        } else {
-            Style::default().dim()
-        };
-        let name_line = if name_active {
-            dialog_common::field_with_cursor(
-                "  Name:     ",
-                &popup.name,
-                popup.cursor_pos,
-                label_style,
-                name_val_style,
-            )
-        } else {
-            Line::from(vec![
-                Span::styled("  Name:     ", label_style),
-                Span::styled(&popup.name, name_val_style),
-            ])
-        };
         frame.render_widget(
-            Paragraph::new(name_line),
-            Rect::new(inner.x, inner.y + 1, inner.width, 1),
-        );
-
-        // Revision field
-        let rev_active = popup.active_field == PopupField::ChangeId;
-        let rev_val_style = if rev_active {
-            Style::default()
-        } else {
-            Style::default().dim()
-        };
-        let rev_line = if rev_active {
-            dialog_common::field_with_cursor(
-                "  Revision: ",
-                &popup.change_id,
-                popup.cursor_pos,
-                label_style,
-                rev_val_style,
-            )
-        } else {
-            Line::from(vec![
-                Span::styled("  Revision: ", label_style),
-                Span::styled(&popup.change_id, rev_val_style),
-            ])
-        };
-        frame.render_widget(
-            Paragraph::new(rev_line),
-            Rect::new(inner.x, inner.y + 3, inner.width, 1),
-        );
-
-        // Help line
-        let can_create = !popup.name.trim().is_empty();
-        let enter_style = if can_create {
-            Style::default().bold()
-        } else {
-            Style::default().dim()
-        };
-        let help = Line::from(vec![
-            Span::styled("  Enter", enter_style),
-            Span::styled("  create   ", Style::default().dim()),
-            Span::styled("Tab", Style::default().bold()),
-            Span::styled("  switch   ", Style::default().dim()),
-            Span::styled("Esc", Style::default().bold()),
-            Span::styled("  back", Style::default().dim()),
-        ]);
-        frame.render_widget(
-            Paragraph::new(help),
+            Paragraph::new(popup.footer().line()),
             Rect::new(
                 inner.x,
                 inner.y + inner.height.saturating_sub(1),
@@ -626,6 +618,20 @@ impl BookmarksDialog {
 }
 
 impl NewBookmarkPopup {
+    /// Whether the name is anything but whitespace, which `Enter` requires.
+    fn has_name(&self) -> bool {
+        !self.name.trim().is_empty()
+    }
+
+    /// `Enter` creates the bookmark; it is dim until there is a name.
+    fn footer(&self) -> Footer<'static> {
+        Footer::new(vec![
+            FooterKey::proceed("Enter", "create").available(self.has_name()),
+            FooterKey::secondary("Tab", "switch"),
+            FooterKey::secondary("Esc", "back"),
+        ])
+    }
+
     fn active_ref(&self) -> &str {
         match self.active_field {
             PopupField::Name => &self.name,
@@ -645,7 +651,7 @@ impl NewBookmarkPopup {
         }
     }
 
-    /// Typing in the ChangeId field exits revision-cycling mode.
+    /// Typing in the `ChangeId` field exits revision-cycling mode.
     fn exit_revision_cycle(&mut self) {
         if self.active_field == PopupField::ChangeId {
             self.revision_index = None;
@@ -658,4 +664,131 @@ pub(crate) enum HitZone {
     ToggleTug,
     ToggleDelete,
     BookmarkEntry(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jujutsu::{RevisionInfo, Workspace};
+    use crate::tui::dialog_common::KeyRole;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+
+    fn dialog() -> BookmarksDialog {
+        let ws = Workspace {
+            name: "feature".to_string(),
+            change_id: "head-change".to_string(),
+            description: "workspace head".to_string(),
+            bookmarks_at_head: vec![],
+            bookmarks_behind: vec![],
+            is_current: true,
+            path: PathBuf::from("/repo/feature"),
+            root_diagnostic: None,
+            revisions: vec![RevisionInfo {
+                change_id: "rev-0".to_string(),
+                description: "head".to_string(),
+            }],
+            last_modified: None,
+        };
+        BookmarksDialog::new(&ws, "rev-0".to_string())
+    }
+
+    fn type_text(dialog: &mut BookmarksDialog, text: &str) {
+        for c in text.chars() {
+            dialog.new_popup_insert_char(c);
+        }
+    }
+
+    /// The popup's value area on `row_offset` (1 = Name, 3 = Revision), exactly
+    /// as drawn on an 80×24 screen.
+    fn popup_value(dialog: &BookmarksDialog, row_offset: u16) -> String {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| dialog.draw(frame, area)).unwrap();
+        let inner = BookmarksDialog::popup_inner(area);
+        let buffer = terminal.backend().buffer();
+        (inner.x + POPUP_LABEL_WIDTH..inner.x + inner.width)
+            .map(|x| buffer[(x, inner.y + row_offset)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_bookmark_name_keeps_the_cursor_visible() {
+        let mut dialog = dialog();
+        dialog.open_new_popup();
+        let name = "abcdefghij".repeat(6);
+        type_text(&mut dialog, &name);
+        // 34 value columns: the marker, the last 32 characters, the caret cell.
+        assert_eq!(popup_value(&dialog, 1), format!("…{} ", &name[28..]));
+    }
+
+    #[test]
+    fn toggling_popup_fields_resets_the_view() {
+        let mut dialog = dialog();
+        dialog.open_new_popup();
+        let name = "abcdefghij".repeat(6);
+        type_text(&mut dialog, &name);
+        dialog.new_popup_toggle_field();
+        dialog.new_popup_delete_to_start();
+        let revision = "0123456789".repeat(5);
+        type_text(&mut dialog, &revision);
+        popup_value(&dialog, 3);
+
+        dialog.new_popup_toggle_field();
+        dialog.new_popup_toggle_field();
+        assert_eq!(popup_value(&dialog, 3), format!("…{} ", &revision[18..]));
+        assert_eq!(popup_value(&dialog, 1), format!("{}…", &name[..33]));
+    }
+
+    fn dialog_with_a_bookmark() -> BookmarksDialog {
+        let ws = Workspace {
+            name: "feature".to_string(),
+            change_id: "head-change".to_string(),
+            description: "workspace head".to_string(),
+            bookmarks_at_head: vec![("feat".to_string(), "rev-0".to_string())],
+            bookmarks_behind: vec![],
+            is_current: true,
+            path: PathBuf::from("/repo/feature"),
+            root_diagnostic: None,
+            revisions: vec![RevisionInfo {
+                change_id: "rev-0".to_string(),
+                description: "head".to_string(),
+            }],
+            last_modified: None,
+        };
+        BookmarksDialog::new(&ws, "rev-0".to_string())
+    }
+
+    #[test]
+    fn bookmarks_footer_is_red_for_delete() {
+        let mut dialog = dialog_with_a_bookmark();
+        let footer = dialog.footer();
+        assert_eq!(footer.text(), "  y/Enter  tug   a  all   Esc  back");
+        assert_eq!(footer.main().role, KeyRole::Proceed);
+        assert!(!footer.main().available, "nothing is selected");
+
+        dialog.toggle_selection();
+        assert!(dialog.footer().main().available);
+        dialog.action = BookmarkAction::Delete;
+        let footer = dialog.footer();
+        assert_eq!(footer.text(), "  y/Enter  delete   a  all   Esc  back");
+        assert_eq!(footer.main().role, KeyRole::Destroy);
+    }
+
+    #[test]
+    fn new_bookmark_footer_dims_enter_without_a_name() {
+        let mut dialog = dialog();
+        dialog.open_new_popup();
+        let footer = dialog.new_popup.as_ref().unwrap().footer();
+        assert_eq!(footer.text(), "  Enter  create   Tab  switch   Esc  back");
+        assert!(!footer.main().available);
+        type_text(&mut dialog, "  ");
+        assert!(
+            !dialog.new_popup.as_ref().unwrap().footer().main().available,
+            "spaces only"
+        );
+        type_text(&mut dialog, "feat");
+        assert!(dialog.new_popup.as_ref().unwrap().footer().main().available);
+    }
 }

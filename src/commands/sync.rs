@@ -1,15 +1,33 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
+use crate::workspace_link::RepoContext;
 use crate::{jj_utils, jujutsu, operations};
 
 use super::types::SyncModeInfo;
 
-/// Owned-data mirror of the borrow-typed args to `sync_with_info`, used to
-/// shuttle a deferred sync invocation from a TUI key-handler into the
-/// `run_tui` drain block (see `PendingHandoff::Sync`).
+/// Parameters for a sync operation, matching `CloseParams`/`TransferParams`.
+pub struct SyncParams<'a> {
+    /// The repository this operation is anchored to, and the sole provider of
+    /// its root. See `CloseParams::ctx`.
+    pub ctx: &'a RepoContext,
+    pub source_name: &'a str,
+    pub source_path: &'a Path,
+    pub target_name: &'a str,
+    pub target_path: &'a Path,
+    pub workspace_path_template: &'a str,
+    pub repo_name: &'a str,
+    pub author: Option<&'a str>,
+    /// Config gate for the post-op Finder-metadata restore writes
+    /// (`preserve-finder-xattrs`); fidelity warnings are unconditional.
+    pub preserve_finder_xattrs: bool,
+}
+
+/// Owned-data mirror of `SyncParams`, used to shuttle a deferred sync
+/// invocation from a TUI key-handler into the `run_tui` drain block (see
+/// `PendingHandoff::Sync`). Carries the `SyncModeInfo` too, which the borrowed
+/// struct does not: `sync_with_info` takes it as a separate argument.
 pub struct SyncParamsOwned {
-    pub repo_root: PathBuf,
     pub info: SyncModeInfo,
     pub source_name: String,
     pub source_path: PathBuf,
@@ -25,115 +43,173 @@ pub struct SyncParamsOwned {
 ///
 /// Detects sync mode, validates head info, calls `operations::sync`,
 /// and handles post-op cleanup (staleness + bookmark advancement).
-#[allow(clippy::too_many_arguments)]
-pub fn sync(
-    repo: &Path,
-    src_name: &str,
-    src_path: &Path,
-    tgt_name: &str,
-    tgt_path: &Path,
-    workspace_path_template: &str,
-    repo_name: &str,
-    author: Option<&str>,
-    preserve_finder_xattrs: bool,
-) -> Result<operations::SyncOutcome> {
-    sync_with_info(
-        repo,
-        &super::detect_sync_mode(repo, src_name, tgt_name),
-        src_name,
-        src_path,
-        tgt_name,
-        tgt_path,
-        workspace_path_template,
-        repo_name,
-        author,
-        preserve_finder_xattrs,
-    )
+pub fn sync(params: &SyncParams<'_>) -> Result<operations::SyncOutcome> {
+    let info = super::detect_sync_mode(params.ctx, params.source_name, params.target_name)?;
+    sync_with_info(params, &info)
 }
 
 /// Execute sync with pre-computed sync info (TUI path).
-#[allow(clippy::too_many_arguments)]
 pub fn sync_with_info(
-    repo: &Path,
+    params: &SyncParams<'_>,
     info: &SyncModeInfo,
-    src_name: &str,
-    src_path: &Path,
-    tgt_name: &str,
-    tgt_path: &Path,
-    workspace_path_template: &str,
-    repo_name: &str,
-    author: Option<&str>,
-    preserve_finder_xattrs: bool,
 ) -> Result<operations::SyncOutcome> {
+    let ctx = params.ctx;
+
+    // Freeze the bookmark plan up front, from the same info the preview was
+    // built from, and hand it to every gate that forgives op-head movement.
+    // Planning after the gates would mean the gates could only prove the
+    // *heads* unchanged, which says nothing about bookmark state.
+    let plan = super::plan_bookmarks(
+        ctx,
+        super::ResolvedOperation::Sync,
+        info,
+        params.source_name,
+        params.target_name,
+        params.workspace_path_template,
+        params.repo_name,
+    )?;
+    let guard = super::PlanGuard {
+        plan: &plan,
+        workspace_path_template: params.workspace_path_template,
+        repo_name: params.repo_name,
+    };
+
     // Lenient validation: SyncModeInfo is the complete sync plan, so an
     // op-head move with a plan-equivalent re-detection may proceed (with the
     // fresh info). Anything else bails.
-    let validated = super::validate_head_info(repo, info, src_name, tgt_name, true)?;
+    let validated = super::validate_head_info(
+        ctx,
+        info,
+        params.source_name,
+        params.target_name,
+        true,
+        Some(guard),
+    )?;
 
     // Execution-time freshness + protection (all workspaces, fail-loud).
     // Sync rewrites no interior revisions, but its required src/tgt
     // snapshots and its own fast-forward/merge can rebase a third-party
-    // workspace whose `@` descends from src/tgt — the broad descendant-first
+    // workspace whose `@` descends from src/tgt. The broad descendant-first
     // snapshot captures those edits before they could be staled.
     let fresh = super::prepare_execution_freshness(
-        repo,
+        ctx,
         &validated,
-        src_name,
-        src_path,
-        tgt_name,
-        tgt_path,
+        params.source_name,
+        params.source_path,
+        params.target_name,
+        params.target_path,
         true,
         true,
         None,
-        preserve_finder_xattrs,
+        params.preserve_finder_xattrs,
+        Some(guard),
     )?;
+    // Every skip the phase made must reach the user, whatever happens next.
+    let advisories: Vec<String> = fresh
+        .skipped
+        .iter()
+        .map(super::SkippedWorkspace::advisory)
+        .collect();
     let validated = fresh.info;
-    let src_hi = validated.src_head_info();
-    let tgt_hi = validated.tgt_head_info();
-    let src = operations::WsRef {
-        name: src_name,
-        path: src_path,
-        info: &src_hi,
-    };
-    let tgt = operations::WsRef {
-        name: tgt_name,
-        path: tgt_path,
-        info: &tgt_hi,
-    };
 
-    let outcome = operations::sync(repo, src, tgt, author)?;
+    // The rest of the body runs inside this closure, `?` included, so every
+    // exit path gets the advisories attached.
+    let outcome = (|| -> Result<operations::SyncOutcome> {
+        let src_hi = validated.src_head_info();
+        let tgt_hi = validated.tgt_head_info();
+        // The handles the protection phase assessed, not the caller's paths:
+        // every jj call the operation makes inside these workspaces revalidates
+        // them, and only an assessed handle carries the identity to compare
+        // against.
+        let src = operations::WsRef {
+            ws: super::involved_workspace(&fresh.ws_paths, params.source_name)?,
+            info: &src_hi,
+        };
+        let tgt = operations::WsRef {
+            ws: super::involved_workspace(&fresh.ws_paths, params.target_name)?,
+            info: &tgt_hi,
+        };
 
-    if let operations::SyncOutcome::Done { mut warnings } = outcome {
-        // Resolve the legitimate stale state created when each workspace's `@`
-        // was rewritten from the other via --ignore-working-copy. Not a hedge
-        // against jj 0.41's reduced sibling-op false positives (#9314).
-        let _ = jujutsu::update_workspace_stale(src_path);
-        let _ = jujutsu::update_workspace_stale(tgt_path);
-        // Materializations are done — restore Finder metadata and report
-        // link fidelity.
-        warnings.extend(fresh.xattr_guard.restore(&fresh.ws_paths));
-        // Advance singular bookmarks for both workspaces to their effective head.
-        for ws_name in [src_name, tgt_name] {
-            if let Err(e) = jj_utils::advance_singular_bookmark_to_effective_head(
-                repo,
-                workspace_path_template,
-                repo_name,
-                ws_name,
-            ) {
-                warnings.push(format!("{e:#}"));
+        // Both outcomes share one tail, differing only by `mutated`:
+        // `AlreadyInSync` still needs its Finder-metadata guard restored and the
+        // post-op staleness scan, because the protection phase's descendant-first
+        // snapshots can stale a workspace even when nothing was synced.
+        let (mut warnings, mut post_errors, merge_id, mutated) = match operations::sync(
+            ctx,
+            src,
+            tgt,
+            &validated.lca,
+            params.author,
+            &fresh.recovery,
+        )? {
+            operations::SyncOutcome::Done {
+                warnings,
+                post_errors,
+                merge_id,
+            } => (warnings, post_errors, merge_id, true),
+            operations::SyncOutcome::AlreadyInSync {
+                warnings,
+                post_errors,
+            } => (warnings, post_errors, None, false),
+        };
+
+        if mutated {
+            // Each workspace's `@` was rewritten from the other via
+            // --ignore-working-copy, which legitimately leaves it stale. This is
+            // not a workaround for jj's sibling-op false positives (jj #9314).
+            // These two are the directly mutated workspaces, so leaving one stale
+            // is a failure of the operation, not a warning.
+            for workspace in [src.ws, tgt.ws] {
+                if let Err(e) = jujutsu::update_workspace_stale(ctx, workspace) {
+                    post_errors.push(super::types::PostOperationError::from_anyhow(&e));
+                }
             }
         }
-        for chain in [&src_hi.trivial_ids, &tgt_hi.trivial_ids] {
-            let ids: Vec<&str> = chain.iter().map(String::as_str).collect();
-            if let Err(e) = jj_utils::abandon_trivial_heads(repo, &ids) {
-                warnings.push(format!("{e:#}"));
+        // Materializations are done: restore Finder metadata and report link
+        // fidelity. An identity refusal on src or tgt goes to `post_errors`,
+        // since those are the workspaces this operation rewrote.
+        super::fold_restore(
+            fresh.xattr_guard.restore(ctx, &fresh.ws_paths),
+            &mut warnings,
+            &mut post_errors,
+        );
+        if mutated {
+            // Place both singular bookmarks from the frozen plan.
+            let bm_result = super::apply_bookmark_plan(
+                ctx,
+                &plan,
+                merge_id.as_deref(),
+                params.source_name,
+                Vec::new(),
+            );
+            post_errors.extend(bm_result.errors);
+            for chain in [&src_hi.trivial_ids, &tgt_hi.trivial_ids] {
+                let ids: Vec<&str> = chain.iter().map(String::as_str).collect();
+                if let Err(e) = jj_utils::abandon_trivial_heads(ctx, &ids) {
+                    post_errors.push(super::types::PostOperationError::from_anyhow(&e));
+                }
             }
         }
         // WC-behind report: third-party workspaces staled by the sync (no
-        // predicted-stale resolution — sync rewrites no interior revisions).
-        warnings.extend(super::post_op_stale(&fresh.ws_paths, &fresh.stale_skipped));
-        return Ok(operations::SyncOutcome::Done { warnings });
-    }
+        // predicted-stale resolution, since sync rewrites no interior revisions).
+        warnings.extend(super::post_op_stale(
+            ctx,
+            &fresh.ws_paths,
+            &fresh.stale_skipped,
+        ));
 
-    Ok(outcome)
+        Ok(if mutated {
+            operations::SyncOutcome::Done {
+                warnings,
+                post_errors,
+                merge_id,
+            }
+        } else {
+            operations::SyncOutcome::AlreadyInSync {
+                warnings,
+                post_errors,
+            }
+        })
+    })();
+    super::attach_git_export(ctx, super::attach_advisories(outcome, advisories))
 }

@@ -4,12 +4,17 @@
 set -euo pipefail
 export JI_LOG=1
 
-DIR="$(mktemp -d)"
+# Isolate jj before the first invocation: identity via JJ_USER/JJ_EMAIL, and a
+# throwaway HOME/XDG_CONFIG_HOME/JJ_CONFIG so this script cannot write into the
+# developer's real jj config store. See tests/playground-env.sh.
+# shellcheck source=tests/playground-env.sh
+. "$(dirname "$0")/playground-env.sh"
+playground_jail
+
+DIR="$(mktemp -d "${TMPDIR:-/tmp}/ji-playground-divergent.XXXXXX")"
 
 REPO="$DIR/repo"
 jj git init "$REPO"
-jj -R "$REPO" config set --repo user.name "Test"
-jj -R "$REPO" config set --repo user.email "test@test.com"
 
 cd "$REPO"
 
@@ -45,3 +50,4 @@ echo "  repo: $REPO"
 echo ""
 echo "Run: cd $REPO && jj log --color never --no-pager --limit 15"
 echo "Look for '??' markers indicating divergent changes."
+playground_jail_handoff_hint

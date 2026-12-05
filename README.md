@@ -1,46 +1,78 @@
-# ji — Jujutsu workspace manager
+# ji: Jujutsu workspace manager
 
 ![ji](docs/assets/ji-create.jpg)
 
-`ji` is a convenience utility for managing [Jujutsu (jj)](https://jj-vcs.github.io) workspaces. (_Workspaces_ are the jj equivalent of git _worktrees_.)
+`ji` manages [Jujutsu (jj)](https://docs.jj-vcs.dev/latest/) workspaces.
+A *workspace* is a working copy plus its associated repository, jj's equivalent of a git worktree.
+One repository can back many workspaces, each with its own working-copy commit.
 
-`ji` creates, switches, syncs, merges, and cleans up workspaces. It includes:
-- An interactive TUI workspace switcher with a live commit graph and one-key workspace operations
-- A non-interactive CLI exposing the same core workspace operations for scripts and agentic workflows
+`ji` creates, switches, syncs, transfers between, and closes workspaces.
+It includes:
+
+- An interactive TUI workspace switcher with a `jj log` graph pane and one-key workspace operations
+- A non-interactive CLI exposing the same workspace operations for scripts and agentic workflows
 - Per-project configuration: workspace-path templates, pre/post-start hooks, and file templates
-- Graph-aware operations that adapt to how the workspaces relate — auto-selecting fast-forward or merge, with rebase, squash, and other methods available explicitly
-- One-shot undo/redo of `ji` actions, via `ji`-managed bulk operations in the `jj op log`
-- macOS file-metadata fidelity: Finder aliases survive workspace operations (jj strips xattrs when materializing files; `ji` restores them), and broken hard links are reported
+- Operations that adapt to the graph:
+  `ji` compares the two workspaces' effective heads against their selected fork point,
+  classifies the pair into one of four sync states, and picks a method:
+  fast-forward when one side is behind, merge when both moved.
+  `rebase` and `squash` are available as explicit methods
+- Undo/redo of `ji` actions from the TUI:
+  `ji` records the `jj` operation-log head before and after each action,
+  and `Z` runs `jj op restore` back to it
+- macOS file-metadata fidelity: jj writes fresh files into a working copy and strips their xattrs,
+  so `ji` restores them and Finder aliases survive workspace operations.
+  `ji` also reports hard links that jj broke
 
-Currently, only macOS is fully supported, but cross-platform support is on the roadmap.
+macOS 15 (Sequoia) or later only.
+
+New to `ji`, or wondering what those empty `(ji::step-forward)` revisions in your log are?
+[docs/concepts.md](docs/concepts.md) explains `ji`'s model in jj's own terms.
 
 > [!NOTE]
-> `ji` is a lightweight wrapper (a *gi*) for jujutsu. `ji` is a contraction of ***j***(j-g)***i***.
-
+> `ji` is a lightweight wrapper (a *gi*) for jujutsu.
+> `ji` is a contraction of ***j***(j-g)***i***.
 
 ## A handrail for learning jj
 
-Every `ji` operation is a short sequence of jj commands. The TUI close/transfer dialog shows the jj command sequence it will run *before* you confirm (and the dialog's `c` key copies them to the clipboard). If you are still building intuition for jj's primitives, `ji` is a useful way to watch what fast-forward, merge, rebase, and squash look like as jj command sequences on real repository state.
+Every `ji` operation comes down to a short sequence of jj commands.
+Before you confirm anything, the TUI close/transfer dialog sketches the commands it is about to run,
+and `c` copies them to the clipboard.
+If you are still building intuition for jj's primitives,
+watching what fast-forward, merge, rebase, and squash look like against real repository state
+is a useful way to get it.
+
+The sketch is not a full transcript.
+It shows the main graph, workspace, and bookmark commands,
+and leaves out the protection snapshots, freshness checks, and cleanup passes.
+The bookmark lines are exact: preview and execution read one plan,
+so a `jj bookmark set` line names the revision the bookmark will land on.
+[docs/tui.md](docs/tui.md#close-and-transfer) has the details.
 
 ![ji-merge](docs/assets/ji-transfer-detail.gif)
 
-
-
 ## Requirements
 
-- [jj](https://jj-vcs.github.io) v0.42.0 or later
+- macOS 15 (Sequoia) or later
+- [jj](https://docs.jj-vcs.dev/latest/) v0.48.0 or later
+- Git 2.42 or later (jj's minimum)
 
 ## Install
 
-```sh
+```console
 brew tap daeh/jujutsu-gi
 brew trust --formula daeh/jujutsu-gi/ji
 brew install ji && ji config shell install
 ```
 
-This builds `ji` from source (via Homebrew's `rust`) and installs `jj` as a dependency. macOS only. `ji config shell install` adds the wrapper that lets `ji` change your shell's directory on switch (see below). Verify in a new terminal:
+This builds `ji` from source (via Homebrew's `rust`) and installs `jj` as a dependency.
+macOS only.
+`brew trust` marks the formula as loadable, which Homebrew requires for non-official taps.
+`ji config shell install` adds the wrapper
+that lets `ji` change your shell's directory on switch (see below).
+Verify in a new terminal:
 
-```sh
+```console
 ji --version
 ```
 
@@ -49,105 +81,137 @@ ji --version
 
 Build and install the release binary directly:
 
-```sh
+```console
 cargo build --release && cp target/release/ji ~/.local/bin/ && codesign -f -s - ~/.local/bin/ji
 ```
 
 Or install with cargo from the repository:
 
-```sh
+```console
 cargo install --git https://github.com/daeh/jujutsu-gi ji
 ```
 
 Make sure `~/.local/bin` (or `~/.cargo/bin`) is on your `PATH`.
+
 </details>
 
 ## Shell integration
 
-```sh
+```console
 ji config shell install
 ```
 
-This installs a wrapper function for zsh, bash, or fish (detected from the shell you ran it in). For zsh and bash it adds a sourcing line to your shell startup; for fish it installs an autoloaded function (no startup-file edit). The wrapper lets `ji` change the current shell's working directory when you switch workspaces. It previews what it will change and prompts before writing (`--yes` skips the prompt).
+This installs a wrapper function for zsh, bash, or fish (detected from the shell you ran it in).
+For zsh and bash it adds a sourcing line to your shell startup;
+for fish it installs an autoloaded function (no startup-file edit).
+The wrapper lets `ji` change the current shell's working directory when you switch workspaces.
+It previews what it will change and prompts before writing (`--yes` skips the prompt).
 
-See [`docs/shell-integration.md`](docs/shell-integration.md) for the files it touches, the mechanism, and manual installation.
+See [`docs/shell-integration.md`](docs/shell-integration.md) for the files it touches,
+the mechanism, and manual installation.
 
 ## First use
 
-```sh
+```console
 cd /path/to/your/jj-repo/
 ji init                    # generate .config/ji.toml
 ji                         # launch the TUI
 ```
 
-The TUI shows a workspace list on the left and the commit graph on the right. Press `Enter` to switch to a workspace, `n` to create a new one, `?` for the in-app help, and `q` to quit.
+The TUI shows a workspace list on the left and a `jj log` graph on the right.
+Press `Enter` to switch to a workspace, `n` to create a new one, `?` for the in-app help,
+and `q` to quit.
 
 ## CLI
 
-```
+```console
 ji                               # launch the TUI
-ji switch <target>               # switch to a workspace (by name, bookmark, or change ID)
-ji new <bookmark>                # create a new workspace
-ji close [target]                # close a workspace into a target
-ji transfer [target]             # transfer changes between workspaces (both stay open)
-ji sync [target]                 # sync two workspaces
-ji ls                            # list workspaces
+ji switch <TARGET>               # switch to a workspace (by name, bookmark, or change ID prefix)
+ji new <BOOKMARK>                # create a workspace and a bookmark of that name
+ji close [TARGET]                # integrate a workspace into a target, then forget it
+ji transfer [TARGET]             # move work between workspaces (both stay open)
+ji sync [TARGET]                 # converge two workspaces
+ji ls                            # list workspaces (alias: ji list)
 ji init                          # generate .config/ji.toml
 ji config shell install [SHELL]  # install shell integration
 ji config shell init    [SHELL]  # print shell integration to stdout
 ```
 
-Every command accepts `--help`. Full flag reference and behavior: [`docs/cli.md`](docs/cli.md).
+Every command accepts `--help`.
+Full flag reference and behavior: [`docs/cli.md`](docs/cli.md).
 
 ### Flag summaries
 
-```
-ji new <bookmark> [--revision <REV>] [--path <PATH>] [--message <MSG>] [--create-if-necessary]
+```console
+ji new <BOOKMARK> [--revision <REVISION>] [--path <PATH>] [--message <MESSAGE>]
+                  [--create-if-necessary]
 
-ji close [target] [--source <NAME>] [--delete-files]
-                  [--method {adaptive, merge, squash-merge, fast-forward, detach, abandon}]
+ji close [TARGET] [--source <SOURCE>] [--delete-files]
+                  [--method {adaptive, merge, squash, fast-forward, detach, abandon}]
 
-ji transfer [target] [--source <NAME>]
+ji transfer [TARGET] [--source <SOURCE>]
                      [--method {adaptive, merge, fast-forward-target, fast-forward-source,
-                                rebase, merge-squash}]
+                                rebase, squash}]
 
-ji sync [target] [--source <NAME>]
+ji sync [TARGET] [--source <SOURCE>]
 ```
 
-`ji sync` has no `--method` flag — it always resolves the two workspaces with whichever strategy fits the sync state (fast-forward if one side is behind, merge if diverged).
+`--revision` takes a jj revset that must resolve to a single revision;
+it selects the parent of the new workspace's working-copy commit rather than being reused as it
+(see [docs/concepts.md](docs/concepts.md#creating-a-workspace)).
 
-`ji close` needs a target for the non-disposal methods (`adaptive`, `merge`, `squash-merge`, `fast-forward`): pass a positional `target`, or use `--source <NAME>` (which closes that source into `default@`). A bare `ji close` errors. The disposal methods `detach` and `abandon` take no target.
+`ji sync` has no `--method` flag.
+It always picks the strategy that fits the sync state:
+fast-forward if one side is behind, merge if both moved.
+
+`ji close` needs a target for the non-disposal methods
+(`adaptive`, `merge`, `squash`, `fast-forward`):
+pass a positional `TARGET`, or use `--source`
+(which closes that source into the `default` workspace).
+A bare `ji close` errors.
+The disposal methods `detach` and `abandon` do not require a target.
+A target you pass is still resolved, so an unknown name errors, but it is otherwise unused.
 
 Operations, diagrams, and when to use each method: [`docs/operations.md`](docs/operations.md).
 
 ## TUI keybindings
 
-| Key | Action |
-|---|---|
-| `↑` `↓` | Navigate the workspace list (or graph, if focused) |
-| `→` `←` | Step through a workspace's revision chain |
-| `Enter` | Switch to the selected workspace |
-| `Tab` | Toggle focus between workspace list and commit graph |
-| `n` | New workspace |
-| `x` | Close workspace |
-| `s` | Sync with another workspace |
-| `t` | Transfer changes between workspaces |
-| `v` | Pick a revision to split |
-| `b` | Manage bookmarks |
-| `c` | Copy workspace info to clipboard |
-| `i` | Toggle description / changed-files view |
-| `r` | Cycle sort mode (log order → alphabetical → last modified) |
-| `u` | Update a stale workspace |
-| `o` | Open the jj operation log pane |
-| `Z` / `Y` | Undo / redo ji actions |
-| `?` / `/` | Toggle the help pane |
-| `q` | Quit |
+| Key             | Action                                                     |
+| --------------- | ---------------------------------------------------------- |
+| `↑` `↓` `k` `j` | Navigate the workspace list (or graph, if focused)         |
+| `→` `←`         | Step through the workspace's revision list                 |
+| `Enter`         | Switch to the selected workspace                           |
+| `Tab`           | Toggle focus between workspace list and graph pane         |
+| `n`             | New workspace                                              |
+| `x`             | Close workspace                                            |
+| `s`             | Sync with another workspace                                |
+| `t`             | Transfer changes between workspaces                        |
+| `v`             | Pick a revision to split                                   |
+| `b`             | Manage bookmarks                                           |
+| `c`             | Copy workspace info to clipboard                           |
+| `i`             | Toggle description / changed-files view                    |
+| `r`             | Cycle sort mode (log order → alphabetical → last modified) |
+| `u`             | Update a stale workspace                                   |
+| `o`             | Open the jj operation log pane                             |
+| `Z` / `Y`       | Undo / redo ji actions                                     |
+| `?` / `/`       | Toggle the help pane                                       |
+| `q`             | Quit                                                       |
 
 Full TUI reference including dialog keybindings: [`docs/tui.md`](docs/tui.md).
 
 ## Configuration
 
-Project config lives at `.config/ji.toml` in the repository root (checked into version control). Generate a starter with `ji init`, then uncomment the sections you need.
+A project's config lives at `.config/ji.toml` in the repository root
+(the `default` workspace), following the [config-dir](https://github.com/pi0/config-dir) convention.
+It should be tracked by version control.
+Generate a starter config with `ji init`, then uncomment the sections you need.
+
+Hooks run through `sh -c`, and `.config/ji.toml` is checked in, so ji asks before running one.
+The first `ji new` in a repository shows each hook command's exact text
+and stores your approval against that repository; editing a hook asks again.
+Declining cancels the command.
+Approve a batch ahead of time with `ji config approvals add --configured`,
+and read an unfamiliar `.config/ji.toml` anyway.
 
 ```toml
 # Where new workspaces are created (relative to the repo root).
@@ -166,20 +230,22 @@ server = "npm run dev"
 ".envrc" = 'export PROJECT_ROOT="{{ workspace_path }}"'
 ```
 
-Full field reference, template variables, and hook semantics: [`docs/configuration.md`](docs/configuration.md).
+Full field reference, template variables, and hook semantics:
+[`docs/configuration.md`](docs/configuration.md).
 
 ## Documentation
 
-| Page | What it covers |
-|---|---|
-| [docs/installation.md](docs/installation.md) | Prerequisites, build, install, upgrade |
-| [docs/shell-integration.md](docs/shell-integration.md) | The shell wrapper and how to install it |
-| [docs/configuration.md](docs/configuration.md) | Full `.config/ji.toml` reference |
-| [docs/cli.md](docs/cli.md) | Every subcommand and flag |
-| [docs/tui.md](docs/tui.md) | TUI layout, keybindings, dialogs, modes |
-| [docs/operations.md](docs/operations.md) | Sync, transfer, close — diagrams and command sequences |
-| [docs/xattrs.md](docs/xattrs.md) | macOS Finder aliases, xattrs, and hard links across workspace operations |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Problem / solution pairs |
+| Page                                                   | What it covers                                                           |
+| ------------------------------------------------------ | ------------------------------------------------------------------------ |
+| [docs/concepts.md](docs/concepts.md)                   | ji's model in jj terms: effective heads, sync states, helper revisions   |
+| [docs/installation.md](docs/installation.md)           | Prerequisites, build, install, upgrade                                   |
+| [docs/shell-integration.md](docs/shell-integration.md) | The shell wrapper and how to install it                                  |
+| [docs/configuration.md](docs/configuration.md)         | Full `.config/ji.toml` reference                                         |
+| [docs/cli.md](docs/cli.md)                             | Every subcommand and flag                                                |
+| [docs/tui.md](docs/tui.md)                             | TUI layout, keybindings, dialogs, modes                                  |
+| [docs/operations.md](docs/operations.md)               | Sync, transfer, and close: diagrams and command sequences                |
+| [docs/xattrs.md](docs/xattrs.md)                       | macOS Finder aliases, xattrs, and hard links across workspace operations |
+| [docs/troubleshooting.md](docs/troubleshooting.md)     | Problem / solution pairs                                                 |
 
 ## License
 

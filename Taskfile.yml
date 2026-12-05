@@ -15,7 +15,6 @@ vars:
   BIN_NAME: ji
 
 tasks:
-
   # === BUILD ===
 
   build:
@@ -27,23 +26,85 @@ tasks:
     generates:
       - target/debug/{{.BIN_NAME}}
     cmds:
-      - cargo build
+      - cargo build --locked
 
   build:clean:
     desc: Nuke all caches and do a full dev build + install from scratch
     cmds:
       - task: clean
-      - cargo build
+      - cargo build --locked
 
   release:
     # Use `task release --force` to rebuild regardless of file fingerprints.
     desc: Build universal macOS binary, generate man + completions, and install
+    vars:
+      JJ_INSTALL_URL: https://docs.jj-vcs.dev/latest/install-and-setup/
     sources:
       - src/**/*.rs
       - xtask/src/**/*.rs
       - Cargo.toml
       - Cargo.lock
     cmds:
+      # Refuse a missing or too-old jj before building. A command rather than a
+      # precondition: `--force` skips preconditions. The minimum is read from
+      # the runtime check's one definition so the two cannot drift, and the
+      # version is judged as that check judges it: `jj ` plus a strict semver,
+      # where a pre-release of the minimum is older than it. Anything else,
+      # including an unreadable minimum, is refused. The two differ only on
+      # output no jj prints: a component above u64::MAX passes here and fails
+      # at runtime, and surrounding non-ASCII whitespace fails here.
+      - |
+        url={{.JJ_INSTALL_URL | q}}
+        min=$(sed -n 's/^const MIN_JJ_VERSION: &str = "\([0-9][0-9.]*\)";$/\1/p' src/jujutsu.rs)
+        if [ -z "$min" ]; then
+          printf 'Could not read MIN_JJ_VERSION from src/jujutsu.rs\n' >&2
+          exit 1
+        fi
+        if ! command -v jj >/dev/null; then
+          printf 'jj is not on PATH. ji needs jj %s or later: %s\n' "$min" "$url" >&2
+          exit 1
+        fi
+        found=$(jj --version 2>/dev/null) || found=''
+        if ! printf '%s' "$found" | awk -v min="$min" '
+          function idents(str, numeric,   n, part, i) {
+            if (str == "") return 0
+            n = split(str, part, ".")
+            for (i = 1; i <= n; i++) {
+              if (part[i] !~ /^[0-9A-Za-z-]+$/) return 0
+              if (numeric && part[i] ~ /^0[0-9]+$/) return 0
+            }
+            return 1
+          }
+          { s = (NR == 1) ? $0 : s "\n" $0 }
+          END {
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            if (substr(s, 1, 3) != "jj ") exit 1
+            v = substr(s, 4)
+            i = index(v, "+")
+            if (i) {
+              if (!idents(substr(v, i + 1), 0)) exit 1
+              v = substr(v, 1, i - 1)
+            }
+            pre = 0
+            i = index(v, "-")
+            if (i) {
+              if (!idents(substr(v, i + 1), 1)) exit 1
+              v = substr(v, 1, i - 1)
+              pre = 1
+            }
+            if (v !~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/) exit 1
+            split(v, f, ".")
+            split(min, m, ".")
+            for (i = 1; i <= 3; i++) {
+              if (f[i] + 0 > m[i] + 0) exit 0
+              if (f[i] + 0 < m[i] + 0) exit 1
+            }
+            exit pre
+          }'; then
+          printf 'ji needs jj %s or later; found "%s". Upgrade: %s\n' "$min" "$found" "$url" >&2
+          exit 1
+        fi
       # Universal binary: build for both architectures, then lipo.
       # `rustup target add` is idempotent; cheap re-run is safe.
       - rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -51,9 +112,9 @@ tasks:
       - cargo build --release --target x86_64-apple-darwin
       - mkdir -p target/universal
       - lipo -create
-          -output target/universal/{{.BIN_NAME}}
-          target/aarch64-apple-darwin/release/{{.BIN_NAME}}
-          target/x86_64-apple-darwin/release/{{.BIN_NAME}}
+        -output target/universal/{{.BIN_NAME}}
+        target/aarch64-apple-darwin/release/{{.BIN_NAME}}
+        target/x86_64-apple-darwin/release/{{.BIN_NAME}}
       - task: gen-man
       - task: gen-completions
       - cp target/universal/{{.BIN_NAME}} '{{.HOME}}/.local/bin/'
@@ -84,6 +145,40 @@ tasks:
       - task: clean
       - task: release
 
+  uninstall:
+    desc: Remove everything `task release` installed (shell integration, binary, man page)
+    cmds:
+      # Shell integration first, while the binary that knows how to remove it
+      # still exists. Every supported shell is named explicitly: `release`
+      # installs for whichever shell was active at the time, so uninstalling
+      # only the *currently* active one would strand the other's wrapper. A
+      # shell that was never configured is a no-op, so this is safe to repeat.
+      #
+      # Prefer the installed binary (it matches what wrote those files); fall
+      # back to a source build when it is already gone.
+      - |
+        set -eu
+        BIN='{{.HOME}}/.local/bin/{{.BIN_NAME}}'
+        if [ -x "$BIN" ]; then
+          run_ji() { "$BIN" "$@"; }
+        else
+          echo ':: installed binary absent — using a source build for shell cleanup'
+          run_ji() { cargo run --locked --quiet -- "$@"; }
+        fi
+        failed=''
+        for sh in zsh bash fish; do
+          run_ji config shell uninstall "$sh" || failed="$failed $sh"
+        done
+        if [ -n "$failed" ]; then
+          echo ":: shell cleanup failed for:$failed" >&2
+          echo ':: binary and man page left in place — resolve, then re-run' >&2
+          exit 1
+        fi
+      # Only once every shell is clean. Absent files are not an error, so a
+      # second run succeeds.
+      - rm -f '{{.HOME}}/.local/bin/{{.BIN_NAME}}'
+      - rm -f '{{.HOME}}/.local/share/man/man1/{{.BIN_NAME}}.1'
+
   # === CLEAN ===
 
   clean:
@@ -97,37 +192,58 @@ tasks:
   check:
     desc: Run cargo check (fast type/borrow checking)
     cmds:
-      - cargo check
+      - cargo check --workspace --all-targets --locked
 
   clippy:
-    desc: Run clippy lints across lib, bins, tests, examples, and xtask
+    desc: Run clippy lints across every workspace member and target
     cmds:
-      # --all-targets covers integration tests and the xtask crate. Plain
-      # `cargo clippy` would only lint lib + main bin and miss test files.
-      - cargo clippy --all-targets -- -D warnings
-
-  fmt:
-    desc: Format code
-    cmds:
-      - cargo fmt
+      # The two flags do different jobs:
+      #   --all-targets selects target kinds (lib, bins, tests, examples)
+      #   --workspace   selects packages
+      # The workspace root is also a package, so `workspace_default_members` is
+      # just `ji`; without --workspace, xtask and test-support are never linted.
+      #
+      # --locked: `task lint` runs this on every edit, and without the flag a
+      # compatible-range dependency bump silently rewrites Cargo.lock as a side
+      # effect of linting, which is easy to mistake for a build artifact.
+      - cargo clippy --workspace --all-targets --locked -- -D warnings
 
   fmt-check:
-    desc: Check formatting without modifying files
+    desc: Check Rust formatting without modifying files
     cmds:
-      - cargo fmt -- --check
+      - cargo fmt --all -- --check
 
-  lint:
-    desc: Run all lints (clippy + format check)
+  # Rust-only lint and format. This is the pair CI runs and the only pair a public
+  # checkout can run: the whole-repo `lint` / `fmt` tasks (Markdown, TOML, YAML,
+  # JSON, shell, fish, Python) live in the dev-only Taskfile.local.yml, because
+  # their tool configs live under the dev-only .config/.
+
+  lint:rs:
+    desc: Lint Rust (clippy + rustfmt check)
     cmds:
       - task: clippy
       - task: fmt-check
 
-  test:
-    desc: Run all tests
+  fmt:rs:
+    desc: Format Rust (rustfmt)
     cmds:
-      # --locked: fail loudly on a stale Cargo.lock instead of silently
-      # rewriting it (same discipline in CI and on contributor machines).
-      - cargo test --locked
+      - cargo fmt --all
+
+  test:
+    desc: Run all tests in a config jail, then prove the jail is clean
+    cmds:
+      # Not bare `cargo test`. The suite drives jj, whose repo-scoped config
+      # commands allocate a permanent entry in the machine-global store at
+      # $XDG_CONFIG_HOME/jj/repos/. Fixtures are hermetic via TestEnv, but that
+      # only covers code which uses it; the runner contains anything that does
+      # not, and fails if the jail comes back dirty.
+      # Tests run in parallel and in unspecified order, so a bypassing test can
+      # allocate before any in-suite tripwire reports it.
+      #
+      # The runner passes --workspace (the root is also a package, so the
+      # default member set is just `ji`) and --locked (fail loudly on a stale
+      # Cargo.lock rather than silently rewriting it).
+      - ./tests/run-jailed.sh
 
   tests:
     desc: Alias for test
@@ -147,10 +263,13 @@ tasks:
       - cargo machete
 
   ci:
-    desc: Mirror of CI workflow — build + lint + test + deny + machete
+    desc: Mirror of CI workflow — build + lint:rs + test + deny + machete
     cmds:
+      # Deliberately lint:rs, not lint: this task exists to reproduce CI, and CI
+      # runs on a runner with none of the non-Rust lint tooling. `task lint` is
+      # the broader local gate.
       - cargo build --release --locked
-      - task: lint
+      - task: lint:rs
       - task: test
       - task: deny
       - task: machete
@@ -178,7 +297,7 @@ tasks:
       - src/**/*.rs
       - Cargo.toml
     cmds:
-      - cargo build 2>&1
+      - cargo build --locked 2>&1
 
   # === MAINTENANCE ===
 
@@ -188,11 +307,13 @@ tasks:
       - rustup update
       # Bump rust-version in Cargo.toml to match the installed stable so
       # cargo upgrade / cargo update don't constrain to the old MSRV.
-      - sed -i '' "s/^rust-version = .*/rust-version = \"$(rustc +stable --version | grep -oE '[0-9]+\.[0-9]+')\"/g" Cargo.toml
+      - cmd: |
+          stable="$(rustc +stable --version | grep -oE '[0-9]+\.[0-9]+')"
+          sed -i '' "s/^rust-version = .*/rust-version = \"$stable\"/g" Cargo.toml
       # cargo-edit provides `cargo upgrade`, which is the only path past
       # the semver-major boundary that `cargo update` refuses to cross.
       - cargo install --locked cargo-edit
-      - cargo upgrade --incompatible
+      - cargo upgrade --incompatible allow
       - cargo update
       - cargo fetch
       # clap + clap_complete are pulled in via their UNSTABLE features
@@ -203,19 +324,23 @@ tasks:
       - cmd: |
           printf '%s\n' \
             'WARNING: clap/clap_complete were upgraded.' \
-            'Their unstable-ext / unstable-dynamic APIs drive dynamic shell completion and can change with no semver signal.' \
+            'Their unstable-ext / unstable-dynamic APIs drive dynamic shell completion' \
+            'and can change with no semver signal.' \
             '' \
             'Automated verification (success: exits 0):' \
             '' \
-            '  task build && cargo test' \
+            '  task build && task test' \
             '' \
             'Manual completion probes (success: each lists the expected workspace names):' \
             '' \
             "  env _CLAP_COMPLETE_INDEX=2 COMPLETE=zsh ./target/debug/ji -- ji switch ''" \
-            "  env _CLAP_COMPLETE_INDEX=2 _CLAP_COMPLETE_COMP_TYPE=9 _CLAP_COMPLETE_SPACE=false COMPLETE=bash ./target/debug/ji -- ji switch ''" \
+            "  env _CLAP_COMPLETE_INDEX=2 _CLAP_COMPLETE_COMP_TYPE=9 \\" \
+            "      _CLAP_COMPLETE_SPACE=false COMPLETE=bash \\" \
+            "      ./target/debug/ji -- ji switch ''" \
             "  env COMPLETE=fish ./target/debug/ji -- ji switch ''" \
             '' \
-            'An empty completion list is a failure even if the probe exits 0; completion is deliberately fail-soft.'
+            'An empty completion list is a failure even if the probe exits 0;' \
+            'completion is deliberately fail-soft.'
         silent: true
 
   # === INTERACTIVE TESTING ===
@@ -239,5 +364,3 @@ tasks:
     desc: Scaffold a test repo with divergent revisions
     cmds:
       - ./tests/playground_divergent.sh
-
-

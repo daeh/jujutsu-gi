@@ -1,7 +1,7 @@
 //! Binary-level integration tests for `ji`'s parent-shell cd behavior.
 //!
 //! Each test runs the real `ji` binary (`CARGO_BIN_EXE_ji`) in a temp jj repo
-//! with an isolated shell env (HOME/XDG_CONFIG_HOME/ZDOTDIR/SHELL, null stdin,
+//! with an isolated shell env (`HOME`/`XDG_CONFIG_HOME`/`ZDOTDIR`/`SHELL`, null stdin,
 //! and a controlled `JI_DIRECTIVE_FILE`), so a developer's real installed
 //! wrapper can't affect the result. These assert exit status / target path /
 //! quiet stderr / rescue wording — not the exact diagnosed reason (the
@@ -9,80 +9,64 @@
 //! pure `cd_reason` unit tests in `src/shell.rs`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use tempfile::TempDir;
+use std::process::{Output, Stdio};
 
-fn jj(dir: &Path, args: &[&str]) {
-    let out = Command::new("jj")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("run jj");
-    assert!(
-        out.status.success(),
-        "jj {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+mod common;
+
+use common::TestRepo;
 
 struct Repo {
-    _tmp: TempDir,
-    home: PathBuf,
-    default_ws: PathBuf,
+    base: TestRepo,
     feature_ws: PathBuf,
 }
 
 impl Repo {
     fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path().to_path_buf();
-        let default_ws = home.join("repo");
-        std::fs::create_dir_all(&default_ws).unwrap();
-        jj(&default_ws, &["git", "init"]);
-        jj(
-            &default_ws,
-            &["config", "set", "--repo", "user.name", "Test"],
-        );
-        jj(
-            &default_ws,
-            &["config", "set", "--repo", "user.email", "t@t.com"],
-        );
-        std::fs::write(default_ws.join("README"), "hi").unwrap();
-        jj(&default_ws, &["describe", "-m", "init"]);
+        let base = TestRepo::with_layout(common::LAYOUT_FLAT);
+        std::fs::write(base.root().join("README"), "hi").unwrap();
+        base.jj(&["describe", "-m", "init"]);
         // Second workspace named "feature" (jj creates the directory), with a
         // distinct change so an adaptive close into default has something to do.
-        let feature_ws = home.join("feature");
-        jj(
-            &default_ws,
-            &[
-                "workspace",
-                "add",
-                "--name",
-                "feature",
-                feature_ws.to_str().unwrap(),
-            ],
-        );
+        let feature_ws = base.tmp().join("feature");
+        base.jj(&[
+            "workspace",
+            "add",
+            "--revision",
+            "@-",
+            "--name",
+            "feature",
+            feature_ws.to_str().unwrap(),
+        ]);
         std::fs::write(feature_ws.join("feat.txt"), "x").unwrap();
-        jj(&feature_ws, &["describe", "-m", "feature work"]);
-        Self {
-            _tmp: tmp,
-            home,
-            default_ws,
-            feature_ws,
-        }
+        base.jj_at(&feature_ws, &["describe", "-m", "feature work"]);
+        Self { base, feature_ws }
     }
 
-    /// Run `ji` from `cwd` with isolated env. `directive` controls
+    fn default_ws(&self) -> &Path {
+        self.base.root()
+    }
+
+    /// Point `feature`'s `.jj/repo` at a path that does not exist, leaving the
+    /// directory and its registration intact. `switch` must still be able to
+    /// reach a workspace in this state.
+    fn break_feature_link(&self) {
+        common::break_ws_link(&self.base, &self.feature_ws, common::BreakMode::Dangling);
+    }
+
+    /// Run `ji` from `cwd` with the fixture's environment. `directive` controls
     /// `JI_DIRECTIVE_FILE`: `None` = unset, `Some(path)` = set (wrapper active),
     /// `Some("")` = empty.
+    ///
+    /// `HOME`/`XDG_CONFIG_HOME` already come from the hermetic recipe, so a
+    /// developer's real installed wrapper cannot affect the result. `ZDOTDIR`
+    /// and `SHELL` are permitted per-test overlays, because `ji` branches on
+    /// them and these tests are about that branch.
     fn run(&self, cwd: &Path, args: &[&str], directive: Option<&str>) -> Output {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ji"));
+        let mut c = self.base.ji();
         c.args(args)
             .current_dir(cwd)
-            .stdin(Stdio::null()) // non-TTY → install never prompts/hangs
-            .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("ZDOTDIR", &self.home)
+            .stdin(Stdio::null()) // non-TTY -> install never prompts/hangs
+            .env("ZDOTDIR", self.base.env.home())
             .env("SHELL", "/bin/zsh");
         match directive {
             None => {
@@ -107,7 +91,7 @@ fn stdout(o: &Output) -> String {
 #[test]
 fn switch_unwrapped_exits_nonzero_with_clean_cd_note() {
     let r = Repo::new();
-    let o = r.run(&r.default_ws, &["switch", "feature"], None);
+    let o = r.run(r.default_ws(), &["switch", "feature"], None);
     let e = stderr(&o);
     assert!(!o.status.success(), "expected non-zero; stderr: {e}");
     assert!(e.contains("(ji)::cd"), "missing cd note: {e}");
@@ -124,9 +108,9 @@ fn switch_unwrapped_exits_nonzero_with_clean_cd_note() {
 #[test]
 fn switch_wrapped_writes_cd_directive() {
     let r = Repo::new();
-    let directive = r.home.join("directive");
+    let directive = r.base.tmp().join("directive");
     let o = r.run(
-        &r.default_ws,
+        r.default_ws(),
         &["switch", "feature"],
         Some(directive.to_str().unwrap()),
     );
@@ -143,15 +127,113 @@ fn switch_wrapped_writes_cd_directive() {
 }
 
 #[test]
+fn switch_into_a_broken_workspace_warns_and_still_goes_there() {
+    // A workspace with a usable root is a valid destination even when it is not
+    // usable as a workspace of this repository. `switch` runs no jj command
+    // there, only writes a `cd` directive, and the user has to stand there to
+    // repair it.
+    let r = Repo::new();
+    r.break_feature_link();
+    let directive = r.base.tmp().join("directive");
+    let o = r.run(
+        r.default_ws(),
+        &["switch", "feature"],
+        Some(directive.to_str().unwrap()),
+    );
+    let e = stderr(&o);
+    assert!(o.status.success(), "expected 0; stderr: {e}");
+
+    let written = std::fs::read_to_string(&directive).unwrap_or_default();
+    assert!(
+        written.contains("feature"),
+        "the cd must still happen: {written:?}"
+    );
+    assert!(
+        e.contains("names a path that does not exist"),
+        "the warning must name the cause: {e}"
+    );
+    assert!(
+        e.contains("jj workspace update-stale") || e.contains("jj workspace forget"),
+        "and the repair: {e}"
+    );
+}
+
+#[test]
+fn switch_into_a_workspace_with_no_directory_is_refused() {
+    // The other half of the table: nothing to cd to, so nothing to warn about.
+    // The directory is removed *without* forgetting, so jj's workspace list
+    // reports the `<Error…>` sentinel and ji sees `RootUnavailable`.
+    let r = Repo::new();
+    std::fs::remove_dir_all(&r.feature_ws).unwrap();
+    let directive = r.base.tmp().join("directive");
+    let o = r.run(
+        r.default_ws(),
+        &["switch", "feature"],
+        Some(directive.to_str().unwrap()),
+    );
+    let e = stderr(&o);
+    assert!(!o.status.success(), "expected non-zero; stderr: {e}");
+    assert!(
+        e.contains("destination unavailable"),
+        "unexpected error: {e}"
+    );
+    assert!(
+        !directive.exists() || std::fs::read_to_string(&directive).unwrap().is_empty(),
+        "a refused switch must not emit a cd directive"
+    );
+}
+
+#[test]
+fn create_if_necessary_switches_into_a_broken_workspace_with_the_same_warning() {
+    // `create_or_switch` bypasses `commands::switch`, so it needs its own check.
+    let r = Repo::new();
+    r.break_feature_link();
+    let directive = r.base.tmp().join("directive");
+    let o = r.run(
+        r.default_ws(),
+        &["new", "feature", "--create-if-necessary"],
+        Some(directive.to_str().unwrap()),
+    );
+    let e = stderr(&o);
+    assert!(o.status.success(), "expected 0; stderr: {e}");
+    assert!(
+        e.contains("names a path that does not exist"),
+        "the same warning must reach this route: {e}"
+    );
+    let written = std::fs::read_to_string(&directive).unwrap_or_default();
+    assert!(
+        written.contains("feature"),
+        "unexpected directive: {written:?}"
+    );
+}
+
+#[test]
+fn create_if_necessary_refuses_a_workspace_with_no_directory() {
+    let r = Repo::new();
+    std::fs::remove_dir_all(&r.feature_ws).unwrap();
+    let o = r.run(
+        r.default_ws(),
+        &["new", "feature", "--create-if-necessary"],
+        Some(r.base.tmp().join("directive").to_str().unwrap()),
+    );
+    let e = stderr(&o);
+    assert!(!o.status.success(), "expected non-zero; stderr: {e}");
+    assert!(
+        e.contains("destination unavailable"),
+        "unexpected error: {e}"
+    );
+}
+
+#[test]
 fn new_unwrapped_exits_zero_with_hint() {
     let r = Repo::new();
     let o = r.run(
-        &r.default_ws,
+        r.default_ws(),
         &[
             "new",
             "scratch",
             "--path",
-            r.home.join("scratch").to_str().unwrap(),
+            r.base.tmp().join("scratch").to_str().unwrap(),
         ],
         None,
     );
@@ -170,7 +252,7 @@ fn new_unwrapped_exits_zero_with_hint() {
 #[test]
 fn empty_directive_on_switch_is_unavailable_nonzero() {
     let r = Repo::new();
-    let o = r.run(&r.default_ws, &["switch", "feature"], Some(""));
+    let o = r.run(r.default_ws(), &["switch", "feature"], Some(""));
     assert!(
         !o.status.success(),
         "empty JI_DIRECTIVE_FILE must not be a silent success; stderr: {}",
@@ -183,7 +265,7 @@ fn empty_directive_on_switch_is_unavailable_nonzero() {
 fn close_default_is_refused() {
     let r = Repo::new();
     // From the default workspace, source resolves to the cwd (default) → refused.
-    let o = r.run(&r.default_ws, &["close", "feature"], None);
+    let o = r.run(r.default_ws(), &["close", "feature"], None);
     let e = stderr(&o);
     assert!(
         !o.status.success(),
@@ -195,19 +277,22 @@ fn close_default_is_refused() {
     );
     // The guard fires before any mutation — nothing is removed.
     assert!(
-        r.feature_ws.exists() && r.default_ws.join("README").exists(),
+        r.feature_ws.exists() && r.default_ws().join("README").exists(),
         "the refused close must remove nothing"
     );
 }
 
 #[test]
-fn rescue_when_current_workspace_deleted() {
+fn closing_the_current_workspace_with_delete_files_exits_quietly() {
     let r = Repo::new();
-    // Standing in the feature workspace, close it into default and delete its files.
-    let o = r.run(&r.feature_ws, &["close", "--delete-files", "default"], None);
+    let o = r.run(
+        &r.feature_ws,
+        &["close", "--method", "detach", "--delete-files"],
+        None,
+    );
     let e = stderr(&o);
     assert!(
-        !o.status.success(),
+        o.status.code() == Some(1),
         "rescue (stranded cwd) must exit non-zero; stderr: {e}"
     );
     assert!(
@@ -217,6 +302,11 @@ fn rescue_when_current_workspace_deleted() {
     assert!(
         e.contains("run: cd '"),
         "rescue should print a quoted cd target; stderr: {e}"
+    );
+    assert!(e.contains("(ji)::cd"), "missing rescue line: {e}");
+    assert!(
+        !e.lines().any(|line| line.starts_with("Error:")),
+        "rescue must exit quietly: {e}"
     );
 }
 
@@ -241,39 +331,38 @@ fn benign_close_keeps_dir_exits_zero_with_hint() {
 fn install_with_yes_writes_without_prompt() {
     let r = Repo::new();
     let o = r.run(
-        &r.default_ws,
+        r.default_ws(),
         &["config", "shell", "install", "zsh", "--yes"],
         None,
     );
     assert!(o.status.success(), "stderr: {}", stderr(&o));
-    assert!(r.home.join(".config/ji/init.zsh").exists());
+    assert!(r.base.env.home().join(".config/ji/init.zsh").exists());
 }
 
 #[test]
 fn install_non_tty_does_not_hang_or_prompt() {
     let r = Repo::new();
-    let o = r.run(&r.default_ws, &["config", "shell", "install", "zsh"], None);
+    let o = r.run(r.default_ws(), &["config", "shell", "install", "zsh"], None);
     assert!(
         o.status.success(),
         "install should succeed non-interactively; stderr: {}",
         stderr(&o)
     );
     // It wrote the managed file rather than waiting for input.
-    assert!(r.home.join(".config/ji/init.zsh").exists());
+    assert!(r.base.env.home().join(".config/ji/init.zsh").exists());
 }
 
 #[test]
 fn install_single_shell_output_is_stable() {
-    let tmp = TempDir::new().unwrap();
-    let home = tmp.path();
+    // No repository here. This is a dry-run of shell installation, so it needs
+    // an isolated HOME and nothing else.
+    let env = common::TestEnv::new();
+    let home = env.home();
     std::fs::write(home.join(".zshrc"), "").unwrap();
 
-    let o = Command::new(env!("CARGO_BIN_EXE_ji"))
+    let o = common::ji_in(&env, home)
         .args(["config", "shell", "install", "zsh", "--dry-run"])
-        .current_dir(home)
         .stdin(Stdio::null())
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("ZDOTDIR", home)
         .env("SHELL", "/bin/zsh")
         .env_remove("JI_DIRECTIVE_FILE")

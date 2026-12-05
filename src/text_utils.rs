@@ -1,6 +1,22 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Render a workspace description's first line, or a placeholder when blank.
+/// Take the first line before escaping so later lines cannot enter the column.
+/// Callers truncate the escaped text to their display width.
+pub fn workspace_description_column(description: &str) -> String {
+    if description.trim().is_empty() {
+        "(no description)".to_string()
+    } else {
+        description_first_line(description)
+    }
+}
+
+/// A description's first line, with control characters made visible.
+pub fn description_first_line(description: &str) -> String {
+    crate::approvals::render_line(description.lines().next().unwrap_or(""))
+}
+
 /// Truncate to fit within `max_cols` display columns, appending "\u{2026}" if truncated.
 pub fn truncate_end(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
@@ -46,7 +62,7 @@ pub fn truncate_start(s: &str, max_cols: usize) -> String {
         }
         skip_width += UnicodeWidthChar::width(c).unwrap_or(0);
     }
-    // Entire string skipped — just the ellipsis.
+    // Entire string skipped: just the ellipsis.
     "\u{2026}".to_string()
 }
 
@@ -97,7 +113,7 @@ pub fn prev_grapheme_boundary(s: &str, byte_pos: usize) -> usize {
 ///
 /// Steps back past any spaces, then past the run of non-space graphemes,
 /// returning the offset immediately after the last preceding space (or 0).
-/// Sound because ASCII `b' '` is a single-byte, single-grapheme entity —
+/// Sound because ASCII `b' '` is a single-byte, single-grapheme entity:
 /// no multi-byte grapheme can begin with `b' '`.
 pub fn prev_word_boundary(s: &str, byte_pos: usize) -> usize {
     let clamped = byte_pos.min(s.len());
@@ -159,7 +175,7 @@ pub fn next_word_boundary(s: &str, byte_pos: usize) -> usize {
 }
 
 /// Peel the first grapheme cluster off `s` for cursor-cell rendering.
-/// Returns `(grapheme, rest)`, or `(" ", "")` when `s` is empty —
+/// Returns `(grapheme, rest)`, or `(" ", "")` when `s` is empty;
 /// the empty case substitutes a space so the cursor cell still has
 /// a visible inverse-video block at end-of-line.
 pub fn peel_first_grapheme_for_cursor(s: &str) -> (&str, &str) {
@@ -212,6 +228,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_description_column_empty() {
+        assert_eq!(workspace_description_column(""), "(no description)");
+    }
+
+    #[test]
+    fn workspace_description_column_whitespace_only() {
+        assert_eq!(
+            workspace_description_column(" \t\r\n\u{2003}"),
+            "(no description)"
+        );
+    }
+
+    #[test]
+    fn workspace_description_column_trailing_newline() {
+        assert_eq!(workspace_description_column("title\n"), "title");
+    }
+
+    #[test]
+    fn workspace_description_column_multiline() {
+        assert_eq!(workspace_description_column("title\n\nbody\n"), "title");
+    }
+
+    #[test]
+    fn workspace_description_column_control_characters() {
+        assert_eq!(
+            workspace_description_column("title\x1e\x1f\nbody\n"),
+            r"title\u{1e}\u{1f}"
+        );
+    }
+
+    #[test]
+    fn workspace_description_column_backslash() {
+        assert_eq!(workspace_description_column(r"title\path"), r"title\\path");
+    }
+
+    #[test]
+    fn workspace_description_column_non_ascii() {
+        assert_eq!(
+            workspace_description_column("café 世界 🌱\nbody\n"),
+            "café 世界 🌱"
+        );
+    }
+
+    #[test]
     fn grapheme_boundary_emoji() {
         // 🇯🇵 is two regional-indicator codepoints (8 UTF-8 bytes) forming
         // one user-perceived character.
@@ -255,9 +315,9 @@ mod tests {
         // From end-of-string, prev returns the start of "beta".
         assert_eq!(prev_word_boundary(s, s.len()), beta_start);
         // From byte_pos == flag_end (just past the flag), prev returns 0
-        // (we walk back past the flag and "alpha" — there's no preceding space).
+        // (we walk back past the flag and "alpha"; there's no preceding space).
         assert_eq!(prev_word_boundary(s, flag_end), 0);
-        // Mid-flag positions are clamped by grapheme walking — they must
+        // Mid-flag positions are clamped by grapheme walking; they must
         // never return an offset inside the flag (i.e. > alpha and < flag_end).
         // We exercise `flag_end - 4` which would be mid-flag if the impl
         // walked bytes; grapheme walking treats the flag as opaque.
@@ -441,7 +501,7 @@ mod tests {
 
     #[test]
     fn col_to_byte_multibyte() {
-        // "ab\u{00e9}cd" — \u{00e9} is 2 bytes, 1 display column.
+        // "ab\u{00e9}cd": \u{00e9} is 2 bytes, 1 display column.
         let s = "ab\u{00e9}cd";
         assert_eq!(col_to_byte_offset(s, 0), 0);
         assert_eq!(col_to_byte_offset(s, 2), 2);
@@ -482,9 +542,10 @@ mod tests {
 
     #[test]
     fn relative_time_short_boundaries() {
+        const DAY: i64 = 86_400;
+
         // epoch=0, now=secs_ago → seconds_ago == secs_ago.
         let ago = |secs: i64| relative_time_short(0, secs);
-        const DAY: i64 = 86_400;
 
         assert_eq!(relative_time_short(10, 0), "future"); // epoch after now
         assert_eq!(ago(0), "now");

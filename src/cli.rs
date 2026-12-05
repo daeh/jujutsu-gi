@@ -58,7 +58,7 @@ pub enum Commands {
         #[arg(add = crate::completion::new_bookmark_completer())]
         bookmark: String,
 
-        /// Revision to branch from (default: @)
+        /// Revision used to choose the new workspace's parent (default: @)
         #[arg(short, long)]
         revision: Option<String>,
 
@@ -127,10 +127,6 @@ pub enum Commands {
     /// Generate project config template
     Init,
 
-    /// Run configured hooks
-    #[command(hide = true)]
-    Hook,
-
     /// Manage user & project configs
     Config {
         #[command(subcommand)]
@@ -147,6 +143,37 @@ pub enum ConfigCommands {
     Shell {
         #[command(subcommand)]
         command: ShellCommands,
+    },
+
+    /// Hook approvals — which repositories may run which hook commands
+    Approvals {
+        #[command(subcommand)]
+        command: ApprovalCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ApprovalCommands {
+    /// List approved hook commands, per repository
+    List,
+
+    /// Approve this repository's configured hook commands
+    Add {
+        /// Approve the hooks configured in this repository. Required: there is
+        /// no free-form template argument, because hook templates are
+        /// multiline and shell-sensitive
+        #[arg(long, required = true)]
+        configured: bool,
+
+        /// Skip the confirmation prompt (assume yes)
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Withdraw a repository's approvals
+    Remove {
+        /// Repository identity, exactly as `ji config approvals list` prints it
+        identity: String,
     },
 }
 
@@ -204,7 +231,7 @@ pub enum ShellCommands {
 
 /// `Cli::command()` adjusted for the completion tree: hide every non-positional
 /// option on each (sub)command so a bare `<TAB>` offers only the positional
-/// candidates (workspaces, bookmarks), not flags. clap_complete still surfaces
+/// candidates (workspaces, bookmarks), not flags. `clap_complete` still surfaces
 /// the hidden flags once the token starts with `-`. clap's built-in `--help` /
 /// `--version` are added too late for `mut_args` to see, so we disable them and
 /// re-add our own for the hide pass to catch. Only the completion tree changes;

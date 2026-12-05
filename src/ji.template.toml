@@ -83,8 +83,24 @@
 # Hooks run in the new workspace directory after creation.
 # Each entry is a named command run via `sh -c`.
 # NB:
+# - Hooks need approval. The first `ji new` in this repository shows each
+#   command's exact text and asks; approving stores it against this
+#   repository, and editing a command asks again. Declining cancels the
+#   command — there is no "create without hooks" mode. Approve a batch ahead
+#   of time with `ji config approvals add --configured`.
 # - pre-start hooks are blocking (sequential, fail-fast).
-# - post-start hooks are fire-and-forget (spawned in background).
+# - A failing pre-start hook is answered differently per surface: `ji new`
+#   unwinds the creation and exits non-zero, keeping the new workspace's
+#   directory only if the hook changed it before failing; the TUI keeps the
+#   workspace and reports the failure. Neither undoes what a hook did outside
+#   the workspace directory.
+# - post-start hooks are fire-and-forget (spawned in background). A hook that
+#   fails to *start* is reported; nothing collects the exit code of one that
+#   starts, and neither unwinds anything.
+# - Substituted "{{ ... }}" values are shell-quoted, so each becomes one word.
+#   Every variable is also exported as JI_<NAME> (JI_WORKSPACE_PATH, ...);
+#   use those inside quoted strings you write yourself, e.g.
+#     sed -i '' "s|$JI_DEFAULT_WORKSPACE_PATH|$JI_WORKSPACE_PATH|g" .mcp.json
 #
 # [pre-start]
 # deps = "uv sync"
@@ -95,8 +111,8 @@
 # ============================================================================
 # File Templates
 # ============================================================================
-# Files to generate in new workspaces. Key is the relative path, value is the 
-# content with template variables expanded. 
+# Files to generate in new workspaces. Key is the relative path, value is the
+# content with template variables expanded.
 # File Templates use the template variables as hooks ("{{ workspace_path }}", etc.).
 # Parent directories are created automatically.
 #

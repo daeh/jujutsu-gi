@@ -1,7 +1,8 @@
 [package]
 name = "xtask"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Build-side tooling for ji (man pages, completions)."
 
@@ -10,3 +11,6 @@ anyhow = "1"
 clap = "4.6"
 clap_mangen = "0.3"
 ji = { path = ".." }
+
+[lints]
+workspace = true

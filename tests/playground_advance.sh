@@ -11,17 +11,22 @@
 set -euo pipefail
 export JI_LOG=1
 
-DIR="$(mktemp -d)"
-DIRECTIVE="$(mktemp)"
-trap 'rm -rf "$DIR" "$DIRECTIVE"' EXIT
+# Isolate jj before the first invocation: identity via JJ_USER/JJ_EMAIL, and a
+# throwaway HOME/XDG_CONFIG_HOME/JJ_CONFIG so this script cannot write into the
+# developer's real jj config store. See tests/playground-env.sh.
+# shellcheck source=tests/playground-env.sh
+. "$(dirname "$0")/playground-env.sh"
+playground_jail
+
+DIR="$(mktemp -d "${TMPDIR:-/tmp}/ji-playground-advance.XXXXXX")"
+DIRECTIVE="$(mktemp "${TMPDIR:-/tmp}/ji-directive.XXXXXX")"
+trap 'rm -rf "$DIR" "$DIRECTIVE"; playground_jail_cleanup' EXIT
 
 REPO="$DIR/repo/eg"
 mkdir -p "$REPO"
 
 # --- init repo ---
 jj git init "$REPO"
-jj -R "$REPO" config set --repo user.name "Test"
-jj -R "$REPO" config set --repo user.email "test@test.com"
 
 cd "$REPO"
 echo "base" > base.txt

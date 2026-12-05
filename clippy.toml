@@ -5,3 +5,7 @@
 
 cognitive-complexity-threshold = 30
 too-many-lines-threshold = 300
+
+# Proper nouns that doc_markdown would otherwise ask to wrap in backticks.
+# ".." keeps clippy's built-in list (macOS, GitHub, ...).
+doc-valid-idents = ["FinderInfo", ".."]

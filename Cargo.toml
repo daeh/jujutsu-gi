@@ -1,16 +1,25 @@
 [workspace]
-members = [".", "xtask"]
+members = [".", "xtask", "test-support"]
+# Explicit rather than inferred from the root package's edition: with three
+# members the resolver in force should be readable without deriving it.
+resolver = "3"
+
+# Inherited by every member via `edition.workspace = true` etc. Inheritance is
+# opt-in: a member that omits the key silently keeps its own value, which for
+# `[lints]` would mean losing `unsafe_code = "forbid"`.
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
 
 [package]
 name = "ji"
-version = "0.1.6"
-edition = "2024"
-rust-version = "1.97"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
 description = "Jujutsu workspace manager TUI"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/daeh/jujutsu-gi"
-homepage = "https://github.com/daeh/jujutsu-gi"
 categories = ["development-tools"]
 keywords = ["jj", "jujutsu", "tui", "vcs"]
 
@@ -23,7 +32,10 @@ name = "ji"
 path = "src/main.rs"
 
 [dependencies]
-ansi-to-tui = "8.0"
+ansi-to-tui = "9.0"
+# The system clipboard, in process. Text only: the default `image-data`
+# feature pulls in image crates ji has no use for.
+arboard = { version = "3.7", default-features = false }
 blake3 = "1"
 anyhow = "1.0"
 # clap + clap_complete are used via their UNSTABLE features (`unstable-ext` for
@@ -35,83 +47,73 @@ clap = { version = "4.6", features = ["derive", "unstable-ext"] }
 clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
 crossterm = "0.29"
 humantime = "2"
-libproc = "0.14"
+libproc = "0.15"
 ratatui = "0.30"
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
-toml = "1.1"
+toml = "1.2"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Safe-Rust route to list/get/setxattr under `unsafe_code = "forbid"`; its sole
 # dependency (rustix) is already in the build graph.
 xattr = "1"
+shell-escape = "0.1"
+# Safe-Rust syscalls std does not expose, under `unsafe_code = "forbid"`:
+# `getuid` for the hook-approval store, `openat`/`fstat`/`fgetxattr` for
+# identity proofs and Finder metadata, process-group signals. Already in the
+# build graph via xattr. File locking uses std (`File::try_lock`), not rustix.
+rustix = { version = "1.1", features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Hermetic fixture environment (TestEnv). A workspace member rather than a
+# `tests/` module because dev-dependencies are the only mechanism that reaches
+# both `tests/*.rs` and `src/**` `#[cfg(test)]`. jj itself uses the same split
+# (`lib/testutils` + `cli/tests/common/`).
+ji-test-support = { path = "test-support" }
+# PTY end-to-end tests (`tests/tui_pty.rs`): a real pseudo-terminal for the
+# binary, and a terminal emulator to read its screen back.
+portable-pty = "0.9"
+vt100 = "0.18"
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 rust_2024_compatibility = { level = "warn", priority = -1 }
 unreachable_pub = "warn"
 # Deferred:
 # - missing_debug_implementations: 18 sites; low value for an application crate
 
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 # Pedantic opt-outs — idiomatic noise for an application (not a library).
-module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# Nursery opt-out: rustc's `unreachable_pub` (warn above) asks for `pub(crate)` on
+# items in private modules, and this lint asks for `pub` on the same items.
+redundant_pub_crate = "allow"
 # High-volume lints deferred for now:
-doc_markdown = "allow"            # pedantic doc-style, low value
-missing_const_for_fn = "allow"    # would inflate diff substantially
-cast_possible_truncation = "allow" # TUI uses usize→u16 deliberately
-cast_possible_wrap = "allow"      # same rationale
-cast_sign_loss = "allow"          # same rationale
-cast_lossless = "allow"           # same rationale
-struct_field_names = "allow"      # pedantic noise
-needless_pass_by_value = "allow"  # would require many signature changes
-trivially_copy_pass_by_ref = "allow"
-too_many_lines = "allow"          # known TUI/event-handler hot spots
-map_unwrap_or = "allow"           # readability is a wash
-option_if_let_else = "allow"      # ditto
-similar_names = "allow"           # ditto
-items_after_statements = "allow"  # ditto
+missing_const_for_fn = "allow"               # would inflate diff substantially
+cast_possible_truncation = "allow"           # TUI uses usize→u16 deliberately
+cast_possible_wrap = "allow"                 # same rationale
+cast_sign_loss = "allow"                     # same rationale
+needless_pass_by_value = "allow"             # would require many signature changes
+too_many_lines = "allow"                     # known TUI/event-handler hot spots
+map_unwrap_or = "allow"                      # readability is a wash
+option_if_let_else = "allow"                 # ditto
+similar_names = "allow"                      # ditto
 # uninlined_format_args: pedantic default (warn) applies.
-redundant_closure_for_method_calls = "allow"
-redundant_pub_crate = "allow"     # bulk pub(crate) sweep deferred
-derive_partial_eq_without_eq = "allow"
 match_same_arms = "allow"
 single_match_else = "allow"
-manual_let_else = "allow"         # auto-fixable; defer
-collapsible_if = "allow"
-collapsible_else_if = "allow"
 fn_params_excessive_bools = "allow"
 struct_excessive_bools = "allow"
-unnested_or_patterns = "allow"
-bool_to_int_with_if = "allow"
-needless_raw_string_hashes = "allow"
-range_plus_one = "allow"
 unused_self = "allow"
 too_long_first_doc_paragraph = "allow"
-collapsible_match = "allow"
-let_underscore_must_use = "allow"
-let_underscore_untyped = "allow"
-useless_let_if_seq = "allow"
-needless_late_init = "allow"
-single_match = "allow"
-ignored_unit_patterns = "allow"
-format_push_string = "allow"
-or_fun_call = "allow"
-unnecessary_wraps = "allow"
-use_self = "allow"                # 30 sites — pedantic stylistic
-needless_bool = "allow"
-needless_return = "allow"
-unnecessary_semicolon = "allow"
-nonminimal_bool = "allow"
 
 [profile.release]
 lto = "thin"
