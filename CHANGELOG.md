@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.3.0 - 2026-12-30
+
+### Added
+
+- `ji new --nested` creates a workspace inside the current one, under `.ji/workspaces/`,
+  and prints its path instead of changing directory,
+  for agents and scripts that can only write where they are.
+
+### Changed
+
+- `ji new` evaluates `--revision`, including the default `@`, in the workspace you run it from,
+  not in `default`.
+- You can run several `ji` commands at once.
+  A repository lock serializes `new`, `sync`, `transfer`, `close`, and TUI changes other than Split.
+- The TUI asks for confirmation before undoing or redoing an action
+  that could also revert other changes, including saved file edits.
+- `--method squash` combines only the workspace's own revisions.
+  `--method abandon` preserves other workspaces' working-copy commits and their ancestors.
+- `ji new` stops in a stale workspace and says how to update it.
+- Building ji from source now requires Rust 1.101.
+- ji now uses `shlex` to quote values in hook commands,
+  so you may see different quoting in the logs.
+  Leave placeholders such as `{{ workspace_path }}` unquoted.
+  Inside double quotes, use the corresponding environment variable, as in `"$JI_WORKSPACE_PATH"`.
+
+### Fixed
+
+- Closing several workspaces into the same target concurrently no longer loses changes.
+- `ji close --delete-files` refuses to delete a directory that contains another workspace,
+  the repository, or the Git files jj needs.
+- Cleanup after sync, transfer, and close keeps empty revisions that another workspace is on.
+- `ji close` stops if the source gains work above its planned effective head.
+  Except with `--method abandon`, it also preserves empty merges that jj would otherwise discard.
+- When `ji new` fails, it preserves subsequent changes to the source workspace
+  and leaves any bookmark that has moved in place.
+- Undoing an action in the TUI no longer removes an edit saved just before it.
+- Sync, transfer, and close no longer fail with "repo changed, please retry"
+  when only `default` is colocated.
+- ji reports the conflicting names and stops when two bookmarks such as `feat/x` and `feat-x`
+  match the same workspace, or when a bookmark name looks like a full revision ID.
+- ji no longer writes its state or log through a symlinked `.ji`.
+- The close dialog keeps its options and keys visible on small terminals,
+  and the deletion prompt shows which workspace it deletes.
+- If a NUL byte prevents a hook from starting,
+  ji now names the hook and the variable containing the byte,
+  or says it found the byte in the command itself.
+
 ## 0.2.0 - 2026-12-04
 
 ### Added

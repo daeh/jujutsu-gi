@@ -4,6 +4,7 @@ use crate::mutation_rev::MutationRev;
 use crate::workspace_link::{AssessedWorkspace, RepoContext};
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -111,11 +112,11 @@ const MAX_DESTRUCTIVE_REVISIONS: usize = 50;
 // The graph embeds a nonce-keyed JSON marker in its single ANSI render;
 // file_show_raw uses an empty template to request only file bytes.
 // Template-shape tests, a source census, and real-runner tests pin the transport.
-// Production --template census: 30 sites here (27 JSON-lines, one graph, one
-// raw file show, one empty reconcile render), 13 in jj_utils.rs, two in mutation_rev.rs, and one in graph.rs,
-// all covered by their template-shape tests. Update
-// machine_json_templates_match_record_fields
-// whenever adding a template or call site.
+// Production --template census: 34 sites here (30 JSON-lines, one graph render,
+// one plain-text graph cross-check, one raw file show, one empty reconcile
+// render), 15 in jj_utils.rs, two in mutation_rev.rs, and one in graph.rs.
+// Update machine_json_templates_match_record_fields whenever adding a
+// template or call site.
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -157,8 +158,8 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //
 // TOTAL RULE: a jj call auto-snapshots the working copy iff it omits
 // `--ignore-working-copy`.
-//   - omit (live):    `jj_cmd_wc`, `jj_cmd_ws_wc` (+ the `run_jj_ws_live`
-//                     wrapper)
+//   - omit (live):    `jj_cmd_wc`, `jj_cmd_ws_wc` (+ the `run_jj_ws_live`,
+//                     `run_jj_ws_live_once`, and `run_live_retrying` wrappers)
 //   - include (read): `jj_cmd`, `jj_cmd_at`, `jj_cmd_ws`, `jj_cmd_bootstrap`
 //                     (+ `run_jj`, `run_jj_bootstrap_timeout`, and the raw
 //                     readers consuming them)
@@ -232,28 +233,32 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //
 // The same reasoning covers the two *deferred* actions that take a directory
 // rather than a repository: a pending `remove_dir_all` after close, and the
-// post-close `cd`. Neither makes a jj call, so no builder guards them; both act
-// an unbounded interval after the decision, across a confirmation prompt or the
-// whole TUI event loop. Each therefore carries a `RetainedDir` captured before
+// post-close `cd`. Neither acts through a jj call, so no builder guards them;
+// both act an unbounded interval after the decision, across a confirmation
+// prompt or the whole TUI event loop. Each therefore carries a `RetainedDir` captured before
 // the close mutated anything and re-proves it immediately before acting:
-// `workspace_link::remove_retained_dir` for the deletion (one implementation for
-// all three delete sites, the creation unwind included) and
-// `shell::apply_close_cd` for the directive.
+// `commands::removal::remove_workspace_files` for the deletion (one
+// implementation for all three delete sites, the creation unwind included) and
+// `shell::apply_close_cd` for the directive. Before deleting files, ji
+// checks the directory and workspace list for other workspaces and looks
+// for the repository itself. A close with deletion also checks before
+// changing anything. A concurrent registration can still escape both checks.
 //
 // FILESYSTEM RULE: the *immediate* repo-root and current-workspace filesystem
 // accesses are guarded too, outside the builders: they spawn no jj at all, so
 // no builder ever sees them. Configuration
 // (`config::load_config`/`create_config`), the hook-approval store key
 // (`approvals::repo_identity`), the undo/redo stack
-// (`action_history::load`/`save`), `.ji` creation (`jj_utils::ensure_ji_dir`),
-// the operation heads (`read_op_heads`, which proves before its `read_dir` and
-// again before each advance of the directory iterator) and the `JI_LOG=1` file
-// each take the context and re-prove it. The unit is the *operation*, not the
-// call: a proof precedes the directory creation, each read, and the file write,
-// so a sequence re-proves between its own steps and a single entry check is not
-// enough. `jj_utils::JiDir` exists
-// to make that expressible: a function handed an already-proven `&Path` could
-// only ever be guarded once. Pinned by
+// (`action_history::load`/`save`), everything else under `.ji`
+// (`state_dir::StateDir`, which holds the directory open and proves before each
+// operation relative to it), and the operation heads (`read_op_heads`, which
+// proves before its `read_dir` and again before each advance of the directory
+// iterator) each take the context and re-prove it. The unit is the *operation*,
+// not the call: a proof precedes the directory creation, each read, and the
+// file write, so a sequence re-proves between its own steps and a single entry
+// check is not enough. `jj_utils::JiDir` exists to make that expressible: a
+// function handed an already-proven `&Path` could only ever be guarded once.
+// Pinned by
 // `every_multi_step_filesystem_access_re_proves_between_its_steps`.
 //
 // COLOR RULE: every builder takes an `OutputMode` and passes exactly one
@@ -267,6 +272,13 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //
 // 1. Read recorded state ........ ignore-WC (`jj_cmd`/`jj_cmd_ws`/`run_jj`);
 //    `git_dir` uses the repo-root builder and raw output for Git path bytes.
+//    `git_for_each_ref` runs Git itself in that directory, ji's one direct
+//    Git call, with the context's environment and no working directory.
+//    `pending_git_refs` compares its answer with jj's own record to find refs
+//    a live command would import, which no jj command reports without
+//    importing them.
+//    `resolve_user_revision` evaluates the user's revset in the workspace it
+//    is given, under the user's config.
 //    per-keystroke shell completion reads via `jj_cmd_bootstrap` +
 //    `run_jj_bootstrap_timeout` (cwd-relative, no version check, no `-R`,
 //    bounded ~9s timeout): `completion_workspaces`/`completion_local_bookmarks`.
@@ -274,6 +286,27 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //    resolved_op_head reads exactly one id, stale_snapshot_log includes an id
 //    array of parents, and preserved_stale_working_copy uses commit-id objects.
 //    tracked_files requests typed JSON entries at @ for Finder capture.
+//    `workspace_chains` reads every workspace's chain for abandon's live check.
+//    After ji forgets the source, `jj_utils::survivors` checks which revisions
+//    still exist and which are still in use. Trivial-head cleanup checks
+//    for divergence and local bookmarks, then checks workspace use before
+//    abandoning each revision. A squash close checks the commits it will combine.
+//    `jj_utils::find_squash_range` lists the workspaces, then resolves the
+//    source's unique commits and their squash destination. Squash repeats
+//    this before `squash_into`. Close also does so before forgetting the source.
+//    Abandon, trivial cleanup, and squash list registered names just before
+//    dispatch so jj can exclude workspace ancestors without aliasable calls.
+//    Before forgetting the source, close reads its head and the chain of
+//    trivial commits below it. It then reads the intervening operations and
+//    the chain at each one (`jj_utils::SourceChain`, pinned to an operation).
+//    Abandon checks the workspace list for a restored source before touching
+//    the bookmarks or reporting a failed abandon.
+//    `snapshot_workspaces` verifies each involved directory with
+//    `workspace_name_on_disk` before the entry snapshots. A close deleting
+//    files verifies its source name again when retaining the .jj marker,
+//    reads `git_dir`, lists workspaces inside the directory, and
+//    checks gitlink ownership before suggesting a close. The
+//    delete reads `git_dir` and the list again (`commands::removal`).
 //    `anchor_colocated` asks jj's own colocation predicate through isolated
 //    `run_jj_read`, without inspecting `.git` (bucket 1).
 //    The stale scan resolves workspace_head_id once, then tracked_files_at and
@@ -294,7 +327,8 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //    Each attached workspace is re-proved immediately before its own
 //    snapshot, capturing pending edits before a rewrite can rebase/stale
 //    them. A jj-stale third-party workspace is left for `update-stale`;
-//    any involved snapshot failure aborts.
+//    any involved snapshot failure aborts. Undo and redo use the same
+//    pass with no required tier so pending edits count as intervening work.
 // 4. WC-behind detection (which workspaces need `update-stale`) ... live
 //    `jj status` (`is_workspace_stale`/`stale_workspace_names`); the
 //    conditional snapshot side effect is incidental (and load-bearing only
@@ -322,12 +356,12 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 // 6. Mutation that reads/writes the WC ... live builders; auto-snapshot
 //    inherent (`op_restore`, `create_workspace`, `split_revision`,
 //    `update_stale`, `update_workspace_stale`, `new_merge`;
-//    `jj_utils::step_head`/`make_head`/`edit_workspace_head` via
-//    `run_jj_ws_live`).
+//    `jj_utils::step_head`/`make_head`/`edit_workspace_head`/`describe_empty_merge` via
+//    `run_jj_ws_live` or `run_jj_ws_live_once`).
 // 7. Mutation under ignore-WC with freshness from a preceding explicit
-//    snapshot ... `workspace_forget` (here) and `operations::forget_workspace`
-//    via `workspace_forget_snapshotted`, the `operations.rs` merge
-//    paths (`snapshot_ws(tgt)` then ignore-WC merge) and create's
+//    snapshot ... `workspace_forget` (here) and `operations::forget_for_abandon`
+//    via `workspace_forget_snapshotted`, the `operations.rs` squash
+//    target snapshot and create's
 //    step-source path.
 //    Buckets 6–7 use the guarded builders and the command layer's re-proofs
 //    at operation boundaries, as described by the IDENTITY RULE above.
@@ -349,24 +383,34 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //
 // Census of live/snapshot call sites (update alongside the tripwire table
 // in `jj_call_census_is_maintained` when adding/removing a site):
-//   - `snapshot_ws`: `workspace_forget` (here), `operations::forget_workspace`
-//     (arms recovery between the snapshot and forget dispatch);
+//   - `snapshot_ws`: `workspace_forget` (here), `operations::forget_for_abandon`
+//     and `forget_source` (which arm recovery between the snapshot and forget
+//     dispatch);
 //     `commands::snapshot_required`, shared by entry (bucket 2) and
 //     the protection phase's involved tier (bucket 3), plus the protection
-//     phase's third-party tier, which retains its skip classifier;
+//     phase's third-party tier in `commands::snapshot_attached`, shared
+//     with undo and redo, which retains its skip classifier;
 //     `commands::create` best-effort entry snapshot ahead of the
 //     Finder-metadata capture (bucket 2; makes the capture's `file list`
 //     see pending source files);
-//     `operations.rs` create step-source, `merge`, `squash`,
-//     `merge_abandon_parents_old` target snapshots (bucket 7);
+//     `operations.rs` create step-source and `squash` target (bucket 7);
+//     the TUI's Split before its undo point (bucket 6);
 //     `jj_utils::check_chain_safety` and `check_emptiness` ahead of their
 //     isolated emptiness reads (bucket 5).
 //   - `snapshot_ws` + `run_jj_ws_read`: `jj_utils::check_chain_safety`,
 //     `check_emptiness` (shared by check_revision_safety/
 //     check_working_copy_safety); both emptiness forms read JSON objects
 //     under the isolated policy (bucket 5).
-//   - `run_jj_ws_live`: `step_head`, `make_head`, `edit_workspace_head`
-//     (bucket 6).
+//   - `run_jj_ws_read` alone: `workspace_name_on_disk` (bucket 1).
+//   - `run_jj_ws_live`: `snapshot_ws`, plus `guarded_new` and `edit_workspace_head`
+//     (bucket 6). Each operand checks the planned heads after jj's own
+//     snapshot, including on retries. `guard_failure` diagnoses refusals
+//     with a single isolated workspace list.
+//   - `run_jj_ws_live_once`: `step_head` and `describe_empty_merge`
+//     (bucket 6). Their decisions depend on a prior reading of the graph.
+//   - `run_live_retrying`: only `run_jj_ws_live` and `create_workspace`.
+//     Rebuild after a sibling-operation refusal at the initial snapshot.
+//     Restore, split, update-stale, and status probes stay single-shot.
 //   - `jj_cmd_wc` (repo-live): `op_restore`, `create_workspace`,
 //     `split_revision`, `update_stale`, `is_working_copy_stale`.
 //   - CONFIG POLICY, orthogonal to the snapshot buckets: every machine read
@@ -380,7 +424,7 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //     `tracked_files_at` (Finder and stale reads), `file_show_raw`.
 //   - `jj_cmd_ws` (workspace ignore-WC, user config): `jj_read_cmd_ws`'s
 //     delegation, `metaedit_author_in_workspace`, `new_on_in_workspace`,
-//     `progress_workspace`.
+//     `progress_workspace`, `resolve_user_revision` (a read, bucket 1).
 //   - `jj_read_cmd` (repo ignore-WC, isolated): `run_jj_read`, `git_dir`;
 //     `stale_snapshot_log` reads the bounded operation graph, and
 //     `preserved_stale_working_copy` reads the workspace head at the snapshot
@@ -394,9 +438,10 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //     ignore-WC policy).
 //     `create_bookmark`, `bookmark_set_exact`, `bookmark_delete`,
 //     `create_bookmark_at`, `abandon_revisions`, and `export_git_refs` are
-//     repo ignore-WC mutations with user config.
+//     repo ignore-WC mutations with user config. Bookmark creates and sets
+//     take symbols, while deletion takes an exact pattern.
 //     The graph uses one ANSI log call; its word-wrap pin comes from `OutputMode::Graph`.
-//     Its templates.log fallback is read once per session through run_jj
+//     The templates.log fallback is read once per session through run_jj
 //     (config get, ignore-WC, bucket 1).
 //     The textual census also counts two TestEnv builders in the recovery tests:
 //     an ignore-WC registry read and an at-operation sibling write.
@@ -407,12 +452,12 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //     The textual census includes two bootstrap fixtures exercising the
 //     workspace and bookmark completion templates through that same runner.
 //     It also includes the output-policy builder test, which spawns no command.
-//   - `jj_cmd_ws_wc` (workspace-live): `snapshot_ws`, `run_jj_ws_live`, `new_merge`,
+//   - `jj_cmd_ws_wc` (workspace-live): `run_jj_ws_live`, `run_jj_ws_live_once`,
 //     `is_workspace_stale`, `update_workspace_stale`.
 //   - `is_workspace_stale`: `stale_workspace_names` (batch), the TUI's
 //     shared `App::probe_staleness` (which serves both the `refresh()`
 //     dialog-open probe and the periodic/selection poll),
-//     `operations::forget_workspace`, and `commands::protect_and_recheck`'s
+//     `operations::forget_for_abandon`, and `commands::snapshot_attached`'s
 //     stale-skip classifier (bucket 3), and `commands::snapshot_required`
 //     after an involved snapshot failure (buckets 2–3).
 //   - `stale_workspace_names`: `commands::post_op_stale` (WC-behind
@@ -421,7 +466,7 @@ pub(crate) fn is_change_id(field: &str) -> bool {
 //     `App::probe_staleness` can apply.
 //   - `update_workspace_stale`: post-op staleness resolution in
 //     sync/close/transfer + `resolve_predicted_stale` + TUI stale actions,
-//     `operations::forget_workspace`'s pre-forget repair,
+//     `operations::forget_for_abandon`'s pre-forget repair,
 //     `commands::create`'s post-add source repair, and the `ji new` unwind's
 //     source restore (bucket 6; jj may rewrite files or create a recovery
 //     commit, which is why the unwind proves the source is still its own
@@ -632,13 +677,12 @@ fn isolate(cmd: &mut Command) {
     cmd.arg("--at-operation=@");
 }
 
-/// jj's refusal to load `@` while the operation heads have diverged.
+/// jj's refusal to load `@` while the operation heads have diverged
+/// (jj 0.48.0, `lib/src/op_walk.rs:65-70,87-104`).
 pub(crate) fn diverged_op_heads(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .to_string()
-            .contains("resolved to more than one operation")
-    })
+    err.downcast_ref::<JjCommandError>()
+        .and_then(JjCommandError::primary_diagnostic)
+        == Some(r#"The "@" expression resolved to more than one operation"#)
 }
 
 /// Let jj merge diverged operation heads under the user's config (identity,
@@ -650,16 +694,22 @@ fn reconcile_op_heads(ctx: &RepoContext) -> Result<()> {
         .context("merging concurrent jj operations under your jj config")
 }
 
-/// Run an isolated read; if the operation heads have diverged, merge them
-/// under the user's config and read once more.
+// One initial attempt and four chances for a concurrent writer to finish.
+const RETRY_DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
+
+/// A concurrent writer can split the heads again between the merge and the
+/// isolated read. Merge under the user's config before each new attempt.
 fn read_reconciling<T>(ctx: &RepoContext, read: impl Fn() -> Result<T>) -> Result<T> {
-    match read() {
-        Err(e) if diverged_op_heads(&e) => {
-            reconcile_op_heads(ctx)?;
-            read()
+    let mut result = read();
+    for delay in RETRY_DELAYS_MS {
+        if !result.as_ref().is_err_and(diverged_op_heads) {
+            break;
         }
-        other => other,
+        thread::sleep(Duration::from_millis(delay));
+        reconcile_op_heads(ctx)?;
+        result = read();
     }
+    result
 }
 
 /// [`jj_cmd`] for a machine read: `--ignore-working-copy`, user and system
@@ -785,21 +835,17 @@ pub fn run_jj_read(ctx: &RepoContext, args: &[&str]) -> Result<String> {
 
 /// Snapshot the working copy of a specific workspace (captures pending edits).
 ///
-/// `jj util snapshot` is conditional (jj 0.48.0, `cli/src/cli_util.rs:1852-1862`): a clean working
-/// copy (including mtime-only changes) produces "No snapshot needed." and
-/// leaves the op head untouched (jj 0.48.0, `cli/src/commands/util/snapshot.rs:89-96`);
-/// only a content change creates a snapshot operation.
+/// Only a tree change creates a snapshot operation
+/// (jj 0.48.0, `cli/src/cli_util.rs:1852-1862`). In a colocated workspace,
+/// even a clean tree can see the op head move as jj imports or exports Git refs
+/// (jj 0.48.0, `cli/src/cli_util.rs:1722-1786`).
 ///
 /// Fails on a jj-stale working copy. Callers rely on this both as a safety
 /// property (`workspace_forget`) and as a classifier (the execution-time
 /// protection phase skips workspaces whose snapshot failed *because* they
 /// are stale; see `commands::prepare_execution_freshness`).
 pub fn snapshot_ws(ctx: &RepoContext, ws: &AssessedWorkspace) -> Result<()> {
-    run_jj_inner(
-        ctx.env(),
-        jj_cmd_ws_wc(ctx, ws, OutputMode::Machine)?,
-        &["util", "snapshot"],
-    )?;
+    run_jj_ws_live(ctx, ws, &["util", "snapshot"], || Ok(()))?;
     Ok(())
 }
 
@@ -820,14 +866,57 @@ pub(crate) fn run_jj_ws_read(
     })
 }
 
-/// Run a jj command in a workspace directory without `--ignore-working-copy`.
-/// jj will auto-snapshot the workspace's working copy before executing.
-pub(crate) fn run_jj_ws_live(
+/// Use a single attempt when the caller cannot repeat its planning checks.
+pub(crate) fn run_jj_ws_live_once(
     ctx: &RepoContext,
     ws: &AssessedWorkspace,
     args: &[&str],
 ) -> Result<String> {
     run_jj_inner(ctx.env(), jj_cmd_ws_wc(ctx, ws, OutputMode::Machine)?, args)
+}
+
+/// Run with auto-snapshot, checking the caller's preconditions again after
+/// every wait and before rebuilding the command against the workspace.
+pub(crate) fn run_jj_ws_live(
+    ctx: &RepoContext,
+    ws: &AssessedWorkspace,
+    args: &[&str],
+    before_retry: impl Fn() -> Result<()>,
+) -> Result<String> {
+    run_live_retrying(
+        ctx,
+        args,
+        || jj_cmd_ws_wc(ctx, ws, OutputMode::Machine),
+        || before_retry().map(|()| true),
+    )
+}
+
+/// Only for commands whose sibling-operation refusal comes from the initial
+/// snapshot, before the command's own changes (jj 0.48.0,
+/// `cli/src/cli_util.rs:1839-1856,3464-3470`). Rebuild after each wait so the
+/// workspace is proved again. A guard can keep jj's refusal (`Ok(false)`)
+/// or return a more specific explanation of why the command must stop.
+fn run_live_retrying(
+    ctx: &RepoContext,
+    args: &[&str],
+    build: impl Fn() -> Result<Command>,
+    can_retry: impl Fn() -> Result<bool>,
+) -> Result<String> {
+    let mut result = run_jj_inner(ctx.env(), build()?, args);
+    for delay in RETRY_DELAYS_MS {
+        if !result.as_ref().is_err_and(|err| {
+            err.downcast_ref::<JjCommandError>()
+                .is_some_and(JjCommandError::sibling_operation)
+        }) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay));
+        if !can_retry()? {
+            break;
+        }
+        result = run_jj_inner(ctx.env(), build()?, args);
+    }
+    result
 }
 
 /// Classify a spawn-time failure from `Command::output()`/`spawn()`.
@@ -870,6 +959,8 @@ fn classify_jj_spawn_failure(err: io::Error, args: &[&str], cwd: Option<&Path>) 
 /// operations can report the command verbatim instead of parsing anyhow text.
 #[derive(Debug)]
 pub struct JjCommandError {
+    /// A revision change used after a forget, as distinct from a failed check.
+    pub(crate) close_mutation: bool,
     command: String,
     stderr: String,
 }
@@ -877,6 +968,10 @@ pub struct JjCommandError {
 impl JjCommandError {
     fn new(args: &[&str], stderr: &[u8]) -> Self {
         Self {
+            close_mutation: matches!(
+                args.first().copied(),
+                Some("new" | "edit" | "squash" | "abandon")
+            ),
             command: format_jj_command(args),
             stderr: String::from_utf8_lossy(stderr)
                 .trim_end_matches(['\r', '\n'])
@@ -892,13 +987,51 @@ impl JjCommandError {
         &self.stderr
     }
 
-    /// jj's primary diagnostic: the text after `Error: ` on the first stderr
-    /// line that begins with it. jj prints that line before its `Caused by:`
-    /// and `Hint:` lines (jj 0.48.0, `cli/src/command_error.rs:1236-1291`).
+    /// The primary user error, excluding the heading.
     pub fn primary_diagnostic(&self) -> Option<&str> {
-        self.stderr
-            .lines()
-            .find_map(|line| line.strip_prefix("Error: "))
+        self.primary_line()?.strip_prefix("Error: ")
+    }
+
+    /// A guarded parent or edit/squash destination selected nothing, or names
+    /// a workspace that is gone.
+    pub(crate) fn empty_operand(&self) -> bool {
+        self.primary_diagnostic().is_some_and(|message| {
+            message == "No revisions found to use as parent"
+                || (message.starts_with("Revset `")
+                    && message.ends_with("` didn't resolve to any revisions"))
+                || (message.starts_with("Workspace `")
+                    && message.ends_with("` doesn't have a working-copy commit"))
+        })
+    }
+
+    /// Skip status, warnings, and leading hints. Only the first error
+    /// heading counts, never a later hint or cause
+    /// (jj 0.48.0, `cli/src/command_error.rs:1236-1291`).
+    fn primary_line(&self) -> Option<&str> {
+        self.stderr.lines().find(|line| {
+            line.starts_with("Error:")
+                || line.starts_with("Config error:")
+                || line.starts_with("Internal error:")
+                || line.starts_with("Caused by:")
+        })
+    }
+
+    /// jj prints this as an internal error with two short operation hashes
+    /// (jj 0.48.0, `cli/src/command_error.rs:302-315,1229-1244` and
+    /// `cli/src/cli_util.rs:4013-4015`). Never match a cause, hint, or argv.
+    pub(crate) fn sibling_operation(&self) -> bool {
+        let Some((repo, wc)) = self
+            .primary_line()
+            .and_then(|line| line.strip_prefix("Internal error: The repo was loaded at operation "))
+            .and_then(|rest| {
+                rest.split_once(", which seems to be a sibling of the working copy's operation ")
+            })
+        else {
+            return false;
+        };
+        let short_hash =
+            |id: &str| id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        short_hash(repo) && short_hash(wc)
     }
 
     #[cfg(test)]
@@ -922,8 +1055,19 @@ fn format_jj_command(args: &[&str]) -> String {
     words.join(" ")
 }
 
-fn shell_quote_word(word: &str) -> String {
+/// Control characters cannot be displayed literally on one line. A backslash
+/// inside single quotes can escape another backslash or quote in fish.
+pub(crate) fn portable_shell_name(name: &str) -> bool {
+    !name.contains('\\') && !name.chars().any(char::is_control)
+}
+
+pub(crate) fn shell_quote_name(name: &str) -> Option<String> {
+    portable_shell_name(name).then(|| shell_quote_word(name))
+}
+
+pub(crate) fn shell_quote_word(word: &str) -> String {
     if !word.is_empty()
+        && !word.starts_with('=')
         && word
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_=+./:@,".contains(c))
@@ -1765,9 +1909,10 @@ struct OpScanRecord {
     #[serde(deserialize_with = "jj_json::op_id")]
     id: String,
     snapshot: bool,
+    description: String,
 }
 
-const OP_SCAN_TEMPLATE: &str = r#"json({"id" => id, "snapshot" => self.snapshot()}) ++ "\n""#;
+const OP_SCAN_TEMPLATE: &str = r#"json({"id" => id, "snapshot" => self.snapshot(), "description" => self.description()}) ++ "\n""#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1878,7 +2023,7 @@ fn stale_snapshot_log(ctx: &RepoContext, head: &OpHeadId) -> Result<Vec<StaleSna
         ],
         LogPolicy::Logged,
     )
-    .context("failed to read stale snapshot operations")?;
+    .context("failed to read recent operations")?;
     parse_stale_snapshot_log(&output)
 }
 
@@ -1896,6 +2041,43 @@ fn operation_ancestors<'a>(
         }
     }
     visited
+}
+
+/// An operation that ran after some base operation.
+pub struct LaterOperation {
+    pub id: OpHeadId,
+    pub parents: Vec<OpHeadId>,
+    /// It does not descend from the base: it started from an earlier operation,
+    /// so its view does not show the base's changes.
+    pub forked: bool,
+}
+
+/// The operations since `base`, newest first. `base` itself is not included.
+///
+/// Fails if `base` is not among the last [`STALE_SNAPSHOT_OP_LIMIT`]
+/// operations: an incomplete answer would read as "nothing else happened".
+pub fn operations_since(ctx: &RepoContext, base: &OpHeadId) -> Result<Vec<LaterOperation>> {
+    let head = require_single_op_head(ctx)?;
+    let ops = stale_snapshot_log(ctx, &head)?;
+    let by_id: HashMap<&OpHeadId, &StaleSnapshotOperation> =
+        ops.iter().map(|op| (&op.id, op)).collect();
+    anyhow::ensure!(
+        by_id.contains_key(base),
+        "more than {STALE_SNAPSHOT_OP_LIMIT} operations ran meanwhile, or the operation log no \
+         longer contains {}",
+        base.as_str()
+    );
+    let known = operation_ancestors(&by_id, base);
+    let since = operation_ancestors(&by_id, &head);
+    Ok(ops
+        .iter()
+        .filter(|op| since.contains(&op.id) && !known.contains(&op.id))
+        .map(|op| LaterOperation {
+            id: op.id.clone(),
+            parents: op.parents.clone(),
+            forked: !operation_ancestors(&by_id, &op.id).contains(base),
+        })
+        .collect())
 }
 
 /// Identify operations by ancestry, never by a change id shared with today's @.
@@ -2097,28 +2279,54 @@ pub fn op_restore(ctx: &RepoContext, op_id: &OpHeadId) -> Result<String> {
     )
 }
 
-/// Check if all operations between `expected_op_id` and the current head are snapshots.
+/// Return true if the head matches `expected_op_id` or only snapshots and
+/// Git exports intervene. Any other operation or a missing baseline within
+/// `limit` returns false. Allow room for every workspace's snapshot and export.
 ///
-/// Returns `Ok(true)` if the heads match or only snapshots intervene.
-/// Returns `Ok(false)` if any non-snapshot operation exists between them.
-/// If `expected_op_id` is not found within `limit` operations, assumes
-/// non-trivial work (fail-closed). Pick `limit` generously for callers that
-/// themselves create many snapshot ops before checking (the execution-time
-/// protection phase snapshots every workspace).
-///
-/// **`Ok(true)` is what authorizes an unconfirmed `jj op restore`**, so every
-/// other outcome, including a record this parser cannot read, is an `Err` and
-/// not a skipped line. See [`scan_only_snapshots`].
-pub fn only_snapshots_since(
+/// Only for the recheck after protection snapshots. History restores must
+/// account for file edits and use [`only_git_exports_between`] instead.
+pub fn only_routine_ops_since(
     ctx: &RepoContext,
     expected_op_id: &OpHeadId,
     limit: usize,
+) -> Result<bool> {
+    scan_routine_ops_at(ctx, expected_op_id, "--at-op=@", limit, OpScan::Protection)
+}
+
+/// Only Git exports can be crossed without asking before undo or redo.
+/// Apply this both to the live head and to gaps between recorded actions.
+pub(crate) fn only_git_exports_between(
+    ctx: &RepoContext,
+    start: &OpHeadId,
+    end: &OpHeadId,
+    limit: usize,
+) -> Result<bool> {
+    scan_routine_ops_at(
+        ctx,
+        start,
+        &format!("--at-operation={end}"),
+        limit,
+        OpScan::History,
+    )
+}
+
+enum OpScan {
+    Protection,
+    History,
+}
+
+fn scan_routine_ops_at(
+    ctx: &RepoContext,
+    expected_op_id: &OpHeadId,
+    at: &str,
+    limit: usize,
+    purpose: OpScan,
 ) -> Result<bool> {
     let limit_str = limit.to_string();
     let output = run_jj_read(
         ctx,
         &[
-            "--at-op=@",
+            at,
             "op",
             "log",
             "--no-graph",
@@ -2128,12 +2336,12 @@ pub fn only_snapshots_since(
             OP_SCAN_TEMPLATE,
         ],
     )?;
-    scan_only_snapshots(&output, expected_op_id)
+    scan_only_routine_ops(&output, expected_op_id, purpose)
 }
 
 /// Decode every record before deciding whether a restore crosses real work.
 /// A malformed record after the expected id must fail closed as well.
-fn scan_only_snapshots(output: &str, expected_op_id: &OpHeadId) -> Result<bool> {
+fn scan_only_routine_ops(output: &str, expected_op_id: &OpHeadId, purpose: OpScan) -> Result<bool> {
     let records: Vec<OpScanRecord> = jj_json::json_lines(output, "operation scan")?;
     anyhow::ensure!(
         !records.is_empty(),
@@ -2143,7 +2351,18 @@ fn scan_only_snapshots(output: &str, expected_op_id: &OpHeadId) -> Result<bool> 
         if record.id == expected_op_id.as_str() {
             return Ok(true);
         }
-        if !record.snapshot {
+        // A colocated snapshot can export bookmarks moved by a snapshot in
+        // another workspace. jj records that separately, without a snapshot
+        // flag (jj 0.48.0, `cli/src/cli_util.rs:1736-1766`). An export leaves
+        // commits, local bookmarks, and workspace heads alone, and restore
+        // keeps the current Git refs and HEADs
+        // (jj 0.48.0, `cli/src/commands/operation/mod.rs:93-117`).
+        // Match the whole description. Imports can carry outside work.
+        if record.snapshot {
+            if matches!(purpose, OpScan::History) {
+                return Ok(false);
+            }
+        } else if record.description != "export git refs" {
             return Ok(false);
         }
     }
@@ -2443,9 +2662,16 @@ pub const NO_RECORDED_ROOT: &str =
 
 impl RootUnrenderable {
     fn diagnostic(&self, name: &str) -> String {
-        let name = crate::approvals::render_line(name);
+        let shown = crate::approvals::render_line(name);
+        let Some(word) = shell_quote_name(name) else {
+            return format!(
+                "jj could not render workspace {shown}'s root; ask jj for this workspace's root to see the error"
+            );
+        };
+        // Bind a leading dash to the option that consumes the name.
+        let separator = if name.starts_with('-') { "=" } else { " " };
         format!(
-            "jj could not render workspace {name}'s root; `jj workspace root --name {name}` shows the root or its error"
+            "jj could not render workspace {shown}'s root; `jj workspace root --name{separator}{word}` shows the root or its error"
         )
     }
 }
@@ -2561,6 +2787,32 @@ impl WorkspaceEntry {
 pub fn list_workspace_entries(ctx: &RepoContext) -> Result<Vec<WorkspaceEntry>> {
     let stdout = run_jj_read(ctx, &["workspace", "list", "--template", LIST_TEMPLATE])?;
     parse_workspace_entries(&stdout)
+}
+
+/// A registration counts even if its directory is missing.
+pub(crate) fn workspace_is_registered(ctx: &RepoContext, name: &str) -> Result<bool> {
+    Ok(list_workspace_entries(ctx)?
+        .iter()
+        .any(|entry| entry.name == name))
+}
+
+/// The name jj itself gives the workspace in `ws`'s directory.
+///
+/// `ws.name()` is the name ji looked the directory up by. The two differ when
+/// workspace directories were exchanged: the path recorded for one then leads
+/// to the other.
+pub fn workspace_name_on_disk(ctx: &RepoContext, ws: &AssessedWorkspace) -> Result<String> {
+    let args = ["workspace", "list", "--template", COMPLETION_WS_TEMPLATE];
+    let stdout = run_jj_ws_read(ctx, ws, &args)?;
+    jj_json::json_lines::<CompletionWorkspaceRecord>(&stdout, "workspace name")?
+        .into_iter()
+        .find_map(CompletionWorkspaceRecord::into_current_name)
+        .with_context(|| {
+            format!(
+                "jj lists no workspace for the directory {}",
+                crate::approvals::render_path(ws.root())
+            )
+        })
 }
 
 /// Parse `LIST_TEMPLATE` output. Pure, so the transport failures a real jj
@@ -2702,6 +2954,22 @@ fn parse_workspace_list<R: WorkspaceListRecord>(
         .collect())
 }
 
+/// Each workspace's name and the revisions unique to it relative to `default`
+/// (`default@..<its working-copy commit>`, newest first), in one call.
+///
+/// The same query [`list_workspaces`] takes its chains from. For `default` the
+/// range is empty, where [`list_workspaces`] reports its whole history.
+pub fn workspace_chains(ctx: &RepoContext) -> Result<Vec<(String, Vec<RevisionInfo>)>> {
+    let stdout = run_jj_read(
+        ctx,
+        &["workspace", "list", "--template", RICH_LIST_TEMPLATE],
+    )?;
+    Ok(parse_rich_workspace_list(&stdout)?
+        .into_iter()
+        .map(|(entry, (revisions, _))| (entry.name, revisions))
+        .collect())
+}
+
 pub fn list_workspaces(ctx: &RepoContext) -> Result<Vec<Workspace>> {
     list_workspaces_with(ctx, RICH_LIST_TEMPLATE)
 }
@@ -2781,6 +3049,7 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(9);
 /// (jj 0.48.0, `cli/src/commit_templater.rs:1345-1354`):
 /// completion runs from cwd without `-R`, so the workspace jj loaded is the one
 /// the user is in, even when its recorded root no longer matches its directory.
+/// [`workspace_name_on_disk`] reads the same answer from an assessed directory.
 const COMPLETION_WS_TEMPLATE: &str = concat!(
     r#"try(json({"name" => name, "time" => self.target().committer().timestamp().format("%s"), "current" => self.current_workspace(), "root" => self.root()}), "#,
     r#"json({"name" => name, "time" => self.target().committer().timestamp().format("%s"), "current" => self.current_workspace(), "root_unrenderable" => true})) ++ "\n""#,
@@ -2791,6 +3060,17 @@ const COMPLETION_WS_TEMPLATE: &str = concat!(
 enum CompletionWorkspaceRecord {
     Full(CompletionWorkspaceFullRecord),
     Unrenderable(CompletionWorkspaceUnrenderableRecord),
+}
+
+impl CompletionWorkspaceRecord {
+    /// The name, if this is the workspace jj loaded.
+    fn into_current_name(self) -> Option<String> {
+        let (name, current) = match self {
+            Self::Full(record) => (record.name, record.current),
+            Self::Unrenderable(record) => (record.name, record.current),
+        };
+        current.then_some(name)
+    }
 }
 
 #[derive(Deserialize)]
@@ -2961,12 +3241,30 @@ pub fn descendant_first_workspaces(
     ctx: &RepoContext,
     entries: &[WorkspaceEntry],
 ) -> Result<Vec<usize>> {
+    order_workspaces(ctx, entries, false)
+}
+
+/// History snapshots have no separate source/target tier. Two workspaces
+/// on one commit get the same rank. Divergent commits with the same change
+/// id still produce duplicate log rows and are refused.
+pub(crate) fn history_snapshot_order(
+    ctx: &RepoContext,
+    entries: &[WorkspaceEntry],
+) -> Result<Vec<usize>> {
+    order_workspaces(ctx, entries, true)
+}
+
+fn order_workspaces(
+    ctx: &RepoContext,
+    entries: &[WorkspaceEntry],
+    allow_shared: bool,
+) -> Result<Vec<usize>> {
     if entries.len() <= 1 {
         return Ok((0..entries.len()).collect());
     }
     let mut expected: HashSet<&str> = HashSet::with_capacity(entries.len());
     for entry in entries {
-        if !expected.insert(entry.change_id.as_str()) {
+        if !expected.insert(entry.change_id.as_str()) && !allow_shared {
             anyhow::bail!(
                 "two workspaces report the same working-copy change id ({}), so the order in \
                  which they must be snapshotted is ambiguous",
@@ -3079,12 +3377,9 @@ pub fn create_workspace(
     msg: &str,
 ) -> Result<()> {
     // Live policy: workspace add must materialize new WC files.
-    let cmd = jj_cmd_wc(ctx, OutputMode::Machine)?;
-    crate::workspace_link::ensure_creation_destination(destination)?;
     let path = destination.operational_path();
-    run_jj_inner(
-        ctx.env(),
-        cmd,
+    run_live_retrying(
+        ctx,
         &[
             "workspace",
             "add",
@@ -3095,6 +3390,20 @@ pub fn create_workspace(
             "--",
             &path.to_string_lossy(),
         ],
+        || {
+            let cmd = jj_cmd_wc(ctx, OutputMode::Machine)?;
+            crate::workspace_link::ensure_creation_destination(destination)?;
+            Ok(cmd)
+        },
+        || {
+            // Without --name, jj uses the last component of the destination
+            // (jj 0.48.0, `cli/src/commands/workspace/add.rs:123-132`).
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Ok(false);
+            };
+            Ok(matches!(workspace_is_registered(ctx, name), Ok(false))
+                && crate::workspace_link::creation_destination_still_empty(destination))
+        },
     )?;
     // Live workspace add already exports pending refs in a colocated anchor.
     ctx.take_iwc_mutation_dispatched();
@@ -3130,6 +3439,35 @@ pub(crate) fn escape_revset_string(s: &str) -> String {
     out
 }
 
+/// The ASCII subset of jj identifiers that also needs no glob escaping
+/// (jj 0.48.0, `dsl/src/revset.pest:20-29`). Only dashes can repeat
+/// between identifier parts.
+pub(crate) fn plain_bookmark(name: &str) -> bool {
+    let mut part = false;
+    let mut dash = false;
+    for byte in name.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'/' => part = true,
+            b'-' if part || dash => part = false,
+            b'.' | b'+' if part => part = false,
+            _ => return false,
+        }
+        dash = byte == b'-';
+    }
+    part
+}
+
+/// Create and set parse a revset symbol, so bare `'qa'` would name `qa`
+/// (jj 0.48.0, `cli/src/commands/bookmark/create.rs:48-50`,
+/// `cli/src/commands/bookmark/set.rs:56-59`, `cli/src/revset_util.rs:303-310`).
+pub(crate) fn bookmark_symbol(name: &str) -> Cow<'_, str> {
+    if plain_bookmark(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!(r#""{}""#, escape_revset_string(name)))
+    }
+}
+
 pub fn create_bookmark(ctx: &RepoContext, ws_name: &str, bookmark_name: &str) -> Result<()> {
     // Use the workspace name revset (e.g. "feature-alpha@") so that the
     // bookmark targets the new workspace's working copy, not default's.
@@ -3143,7 +3481,7 @@ pub fn create_bookmark(ctx: &RepoContext, ws_name: &str, bookmark_name: &str) ->
             "--revision",
             &revset,
             "--",
-            bookmark_name,
+            &bookmark_symbol(bookmark_name),
         ],
     )?;
     Ok(())
@@ -3164,18 +3502,30 @@ pub fn bookmark_set_exact(ctx: &RepoContext, bookmark: &str, revision: &Mutation
             "--revision",
             revision.as_arg(),
             "--",
-            bookmark,
+            &bookmark_symbol(bookmark),
         ],
     )?;
     Ok(())
 }
 
-/// Delete a bookmark.
+/// jj parses delete operands as string expressions and defaults to glob
+/// matching (jj 0.48.0, `cli/src/commands/bookmark/delete.rs:40-57`,
+/// `lib/src/revset.rs:1295-1315`). Shell quoting alone cannot disable it.
+pub(crate) fn exact_bookmark_pattern(bookmark: &str) -> String {
+    format!(r#"exact:"{}""#, escape_revset_string(bookmark))
+}
+
+/// Delete exactly the named bookmark.
 pub fn bookmark_delete(ctx: &RepoContext, bookmark: &str) -> Result<()> {
     run_jj_mutation(
         ctx,
         jj_cmd(ctx, OutputMode::Machine)?,
-        &["bookmark", "delete", "--", bookmark],
+        &[
+            "bookmark",
+            "delete",
+            "--",
+            &exact_bookmark_pattern(bookmark),
+        ],
     )?;
     Ok(())
 }
@@ -3184,13 +3534,24 @@ pub fn bookmark_delete(ctx: &RepoContext, bookmark: &str) -> Result<()> {
 #[serde(deny_unknown_fields)]
 struct LocalBookmarksRecord {
     bookmarks: Vec<String>,
+    divergent: bool,
 }
 
-const TMPL_LOCAL_BOOKMARKS: &str =
-    r#"json({"bookmarks" => local_bookmarks.map(|b| b.name())}) ++ "\n""#;
+const TMPL_LOCAL_BOOKMARKS: &str = r#"json({"bookmarks" => local_bookmarks.map(|b| b.name()), "divergent" => self.divergent()}) ++ "\n""#;
 
 /// List local bookmark names on exactly one revision.
 pub fn local_bookmarks_on(ctx: &RepoContext, revset: &str) -> Result<Vec<String>> {
+    Ok(local_bookmarks_record(ctx, revset)?.bookmarks)
+}
+
+/// Any commit can answer whether its change is divergent. Only a unique
+/// commit can authorize cleanup, and then only if it has no local bookmarks.
+pub(crate) fn cleanup_is_pinned(ctx: &RepoContext, id: &str) -> Result<bool> {
+    let record = local_bookmarks_record(ctx, &format!("latest(change_id({id}))"))?;
+    Ok(record.divergent || !record.bookmarks.is_empty())
+}
+
+fn local_bookmarks_record(ctx: &RepoContext, revset: &str) -> Result<LocalBookmarksRecord> {
     let output = run_jj_read(
         ctx,
         &[
@@ -3202,7 +3563,7 @@ pub fn local_bookmarks_on(ctx: &RepoContext, revset: &str) -> Result<Vec<String>
             TMPL_LOCAL_BOOKMARKS,
         ],
     )?;
-    Ok(jj_json::json_line::<LocalBookmarksRecord>(&output, "local bookmarks")?.bookmarks)
+    jj_json::json_line(&output, "local bookmarks")
 }
 
 /// Create a new bookmark pointing at an arbitrary revision.
@@ -3223,7 +3584,7 @@ pub fn create_bookmark_at(
             "--revision",
             revision.as_arg(),
             "--",
-            bookmark_name,
+            &bookmark_symbol(bookmark_name),
         ],
     )?;
     Ok(())
@@ -3362,10 +3723,7 @@ pub fn bookmark_target(ctx: &RepoContext, name: &str) -> Result<Option<String>> 
     let mut target = None;
     for hit in hits.into_iter().filter(|h| h.name == name) {
         if hit.conflicted {
-            anyhow::bail!(
-                "bookmark '{name}' is conflicted; resolve it with `jj bookmark set` \
-                 before running this operation"
-            );
+            return Err(ConflictedBookmark { name: hit.name }.into());
         }
         target = Some(hit.change_id);
     }
@@ -3379,13 +3737,14 @@ pub fn bookmark_target(ctx: &RepoContext, name: &str) -> Result<Option<String>> 
 /// is only as trustworthy as the identity behind it:
 ///
 /// 1. a subprocess, template or parse failure is an error;
-/// 2. a conflicted exact match is an error: jj offers several targets
-///    and picking one silently is how a preview comes to name a revision
-///    execution does not use;
-/// 3. among clean matches an exact name wins outright, so an exact name
-///    plus a slash alias is not ambiguous;
-/// 4. ambiguity in the sanitized fallback (two aliases sanitizing to the
-///    same derived name) is an error;
+/// 2. a conflicted match, exact or a slash alias, is an error
+///    ([`ConflictedBookmark`]): jj offers several targets and picking one
+///    silently is how a preview comes to name a revision execution does not
+///    use;
+/// 3. exactly one clean match, exact or a slash alias, is the answer;
+/// 4. several clean matches are an error ([`AmbiguousBookmark`]), an exact
+///    name plus a slash alias included: each sanitizes to the derived name, so
+///    any of them could be the workspace's;
 /// 5. no match is the only `Ok(None)`.
 ///
 /// Deliberately does *not* wrap the revset in `latest()`. That would collapse
@@ -3395,59 +3754,89 @@ pub fn resolve_singular_bookmark(
     ctx: &RepoContext,
     derived: &str,
 ) -> Result<Option<ResolvedBookmark>> {
-    let exact = escape_revset_string(derived);
-    let revset = if derived.contains('-') {
-        // Each '-' could be the original '-' or a sanitized '/'.
-        let glob = escape_revset_string(&derived.replace('-', "[-/]"));
-        format!("bookmarks(exact:\"{exact}\") | bookmarks(glob:\"{glob}\")")
-    } else {
-        format!("bookmarks(exact:\"{exact}\")")
-    };
-    let hits = bookmark_hits(ctx, &revset, &format!("resolving bookmark '{derived}'"))?;
-
-    let mut exact_hits: Vec<ResolvedBookmark> = Vec::new();
-    let mut alias_hits: Vec<ResolvedBookmark> = Vec::new();
+    // A bookmark name can itself contain glob syntax. Compare the local
+    // names literally after applying the same slash mapping as creation.
+    let hits = bookmark_hits(
+        ctx,
+        "bookmarks()",
+        &format!("resolving bookmark '{derived}'"),
+    )?;
+    let mut matches: Vec<ResolvedBookmark> = Vec::new();
     for hit in hits {
-        let is_exact = hit.name == derived;
-        let is_alias = hit.name.replace('/', "-") == derived;
-        if hit.conflicted {
-            // Only fatal if this is a bookmark we would actually have used.
-            if is_exact || is_alias {
-                anyhow::bail!(
-                    "bookmark '{}' is conflicted; resolve it with `jj bookmark set` \
-                     before running this operation",
-                    hit.name
-                );
-            }
+        if hit.name != derived && hit.name.replace('/', "-") != derived {
             continue;
         }
-        let resolved = ResolvedBookmark {
-            name: hit.name,
-            change_id: hit.change_id,
-        };
-        if is_exact {
-            exact_hits.push(resolved);
-        } else if is_alias {
-            alias_hits.push(resolved);
+        if hit.conflicted {
+            return Err(ConflictedBookmark { name: hit.name }.into());
+        }
+        if !matches.iter().any(|m| m.name == hit.name) {
+            matches.push(ResolvedBookmark {
+                name: hit.name,
+                change_id: hit.change_id,
+            });
         }
     }
 
-    if let Some(hit) = exact_hits.pop() {
-        return Ok(Some(hit));
-    }
-    alias_hits.dedup_by(|a, b| a.name == b.name);
-    match alias_hits.len() {
-        0 => Ok(None),
-        1 => Ok(alias_hits.pop()),
-        _ => {
-            let names: Vec<&str> = alias_hits.iter().map(|b| b.name.as_str()).collect();
-            anyhow::bail!(
-                "'{derived}' is ambiguous — these bookmarks all sanitize to it: {}",
-                names.join(", ")
-            )
+    if matches.len() > 1 {
+        return Err(AmbiguousBookmark {
+            derived: derived.to_string(),
+            names: matches.into_iter().map(|b| b.name).collect(),
         }
+        .into());
+    }
+    Ok(matches.pop())
+}
+
+/// A bookmark with several targets, where the operation needs one.
+#[derive(Debug)]
+pub struct ConflictedBookmark {
+    name: String,
+}
+
+impl ConflictedBookmark {
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
+
+impl fmt::Display for ConflictedBookmark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "bookmark '{}' is conflicted; resolve it with `jj bookmark set` before running this \
+             operation",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for ConflictedBookmark {}
+
+/// Several clean bookmarks share one sanitized name.
+#[derive(Debug)]
+pub struct AmbiguousBookmark {
+    derived: String,
+    names: Vec<String>,
+}
+
+impl AmbiguousBookmark {
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+}
+
+impl fmt::Display for AmbiguousBookmark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "'{}' is ambiguous — these bookmarks all sanitize to it: {}",
+            self.derived,
+            self.names.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousBookmark {}
 
 /// The kind of change to a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3609,20 +3998,24 @@ fn workspace_head_revset(name: &str) -> String {
 }
 
 /// Resolve a revset the user wrote (`ji new --revision`) to exactly one full
-/// change id, under the user's config so the user's own revset aliases apply.
-/// The answer is validated as a single change id, so a template alias can make
-/// this fail but not silently name a malformed revision; every later read uses
-/// the id, under the isolated policy.
-pub fn resolve_user_revision(ctx: &RepoContext, revset: &str) -> Result<String> {
-    let out = run_jj(
-        ctx,
+/// change id, evaluated in `ws` so `@` is that workspace's commit, and under
+/// the user's config so the user's own revset aliases apply.
+/// Call the method directly so a template alias cannot redirect the result.
+pub fn resolve_user_revision(
+    ctx: &RepoContext,
+    ws: &AssessedWorkspace,
+    revset: &str,
+) -> Result<String> {
+    let out = run_jj_inner(
+        ctx.env(),
+        jj_cmd_ws(ctx, ws, OutputMode::Machine)?,
         &[
             "log",
             "--no-graph",
             "--revision",
             revset,
             "--template",
-            TMPL_CHANGE_ID,
+            r#"json({"change_id" => self.change_id()}) ++ "\n""#,
         ],
     )
     .with_context(|| format!("resolving revision {revset}"))?;
@@ -3713,6 +4106,241 @@ fn git_dir_once(ctx: &RepoContext) -> Result<PathBuf> {
         "jj git root returned an invalid path"
     );
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// The namespaces a live jj command imports Git refs from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitRefKind {
+    /// `refs/heads/<name>`.
+    Branch,
+    /// `refs/tags/<name>`.
+    Tag,
+    /// `refs/remotes/<remote>/<name>`.
+    RemoteBranch,
+}
+
+/// A Git ref as jj names it: `<name>@<remote>`, where the remote of a local
+/// branch or tag is `git`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRef {
+    pub kind: GitRefKind,
+    pub remote: String,
+    pub name: String,
+}
+
+/// jj's name for the local Git repository, reserved as a remote name.
+const LOCAL_GIT_REMOTE: &str = "git";
+
+impl GitRef {
+    /// Parse a full ref name by jj's rules
+    /// (jj 0.48.0, `lib/src/git.rs:366-394`). `None` is a ref jj never imports.
+    fn parse(full_name: &str) -> Option<Self> {
+        let (kind, remote, name) = if let Some(name) = full_name.strip_prefix("refs/heads/") {
+            (GitRefKind::Branch, LOCAL_GIT_REMOTE, name)
+        } else if let Some(name) = full_name.strip_prefix("refs/tags/") {
+            (GitRefKind::Tag, LOCAL_GIT_REMOTE, name)
+        } else {
+            let (remote, name) = full_name.strip_prefix("refs/remotes/")?.split_once('/')?;
+            if remote == LOCAL_GIT_REMOTE {
+                return None;
+            }
+            (GitRefKind::RemoteBranch, remote, name)
+        };
+        if name == "HEAD" && kind != GitRefKind::Tag {
+            return None;
+        }
+        Some(Self {
+            kind,
+            remote: remote.to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    fn full_name(&self) -> String {
+        let (remote, name) = (&self.remote, &self.name);
+        match self.kind {
+            GitRefKind::Branch => format!("refs/heads/{name}"),
+            GitRefKind::Tag => format!("refs/tags/{name}"),
+            GitRefKind::RemoteBranch => format!("refs/remotes/{remote}/{name}"),
+        }
+    }
+}
+
+/// jj's record of one remote or Git-tracking ref. `tracking_target` is present
+/// exactly when the ref is tracked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedRef {
+    name: String,
+    remote: String,
+    #[serde(deserialize_with = "jj_json::optional_commit_ids")]
+    target: Vec<Option<String>>,
+    #[serde(default)]
+    tracking_target: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedRefsRecord {
+    bookmarks: Vec<RecordedRef>,
+    tags: Vec<RecordedRef>,
+}
+
+const TMPL_RECORDED_REFS: &str =
+    r#"json({"bookmarks" => remote_bookmarks, "tags" => remote_tags}) ++ "\n""#;
+
+/// The Git refs `wanted` selects that the next live jj command would import,
+/// read without importing them. An import can rewrite commits and leave
+/// workspaces stale.
+///
+/// jj imports a ref whose commit differs from the one it recorded
+/// (jj 0.48.0, `lib/src/git.rs:940-1024`), so a branch left behind by a bookmark
+/// deleted in jj is not pending, while one Git has moved since is. A remote
+/// branch jj knows and does not track is never pending here: moving it leaves
+/// it untracked, so no local bookmark comes of it.
+///
+/// jj also skips a ref that matches its separate `git_refs` record, which no
+/// command prints. The two records differ only after an undo or restore of the
+/// remote-tracking state, where this can report a ref jj would skip.
+///
+/// The Git directory belongs to the repository, so one read answers for every
+/// workspace, colocated or not. jj is asked for its record only when `wanted`
+/// selects something.
+pub fn pending_git_refs(
+    ctx: &RepoContext,
+    wanted: impl Fn(&GitRef) -> bool,
+) -> Result<Vec<GitRef>> {
+    let git_dir = git_dir(ctx)?;
+    // Names alone first: resolving every ref's object would make one ref with a
+    // missing object fatal.
+    let mut refs: Vec<GitRef> = git_for_each_ref(
+        ctx,
+        &git_dir,
+        "%(refname)",
+        &["refs/heads", "refs/tags", "refs/remotes"],
+    )?
+    .iter()
+    .filter_map(|line| GitRef::parse(line))
+    .collect();
+    refs.retain(wanted);
+    if refs.is_empty() {
+        return Ok(refs);
+    }
+
+    let full_names: Vec<String> = refs.iter().map(GitRef::full_name).collect();
+    let full_names: Vec<&str> = full_names.iter().map(String::as_str).collect();
+    let candidates: Vec<(GitRef, String)> = git_for_each_ref(
+        ctx,
+        &git_dir,
+        "%(refname) %(objecttype) %(objectname) %(*objecttype) %(*objectname)",
+        &full_names,
+    )?
+    .iter()
+    .filter_map(|line| git_ref_commit(line))
+    .collect();
+
+    let mut terms: Vec<String> = Vec::new();
+    for (git_ref, commit) in &candidates {
+        terms.push(format!("present(commit_id({commit}))"));
+        if git_ref.kind == GitRefKind::RemoteBranch {
+            terms.push(format!(
+                "untracked_remote_bookmarks({}, {})",
+                exact_bookmark_pattern(&git_ref.name),
+                exact_bookmark_pattern(&git_ref.remote)
+            ));
+        }
+    }
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = run_jj_read(
+        ctx,
+        &[
+            "log",
+            "--no-graph",
+            "--revision",
+            &terms.join(" | "),
+            "--template",
+            TMPL_RECORDED_REFS,
+        ],
+    )
+    .context("reading jj's record of Git refs")?;
+    let records = jj_json::json_lines::<RecordedRefsRecord>(&output, "recorded Git refs")?;
+    Ok(candidates
+        .into_iter()
+        .filter(|(git_ref, commit)| {
+            !records.iter().any(|record| {
+                let recorded = match git_ref.kind {
+                    GitRefKind::Tag => &record.tags,
+                    GitRefKind::Branch | GitRefKind::RemoteBranch => &record.bookmarks,
+                };
+                recorded.iter().any(|r| {
+                    let untracked =
+                        git_ref.kind == GitRefKind::RemoteBranch && r.tracking_target.is_none();
+                    r.name == git_ref.name
+                        && r.remote == git_ref.remote
+                        && (untracked || r.target == [Some(commit.clone())])
+                })
+            })
+        })
+        .map(|(git_ref, _)| git_ref)
+        .collect())
+}
+
+/// One line of the second read in [`pending_git_refs`]: the ref and the commit
+/// jj would import it at. jj ignores a ref that leads to no commit.
+///
+/// Before Git 2.45, `*` peels a nested tag once and leaves a tag id here. jj
+/// records only commits, so such a tag counts as pending.
+fn git_ref_commit(line: &str) -> Option<(GitRef, String)> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    let [name, kind, object, peeled_kind, peeled] = fields[..] else {
+        return None;
+    };
+    let commit = match (kind, peeled_kind) {
+        ("commit", _) => object,
+        ("tag", "commit" | "tag") => peeled,
+        _ => return None,
+    };
+    Some((GitRef::parse(name)?, commit.to_string()))
+}
+
+/// The lines `git for-each-ref` prints for `patterns`. Lines that are not UTF-8
+/// are skipped: jj cannot import such a name.
+fn git_for_each_ref(
+    ctx: &RepoContext,
+    git_dir: &Path,
+    format: &str,
+    patterns: &[&str],
+) -> Result<Vec<String>> {
+    let mut cmd = Command::new("git");
+    ctx.env().apply_vars(&mut cmd);
+    // `-C` because Git refuses to start in a deleted directory, and ji's own
+    // may be gone: a TUI session outlives the workspace it was started in.
+    cmd.arg("--no-optional-locks")
+        .arg("-C")
+        .arg(git_dir)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("for-each-ref")
+        .arg(format!("--format={format}"))
+        .args(patterns);
+    let start = Instant::now();
+    let output = cmd.output().context("running git for-each-ref")?;
+    crate::subprocess_log::log_git("for-each-ref", start.elapsed());
+    anyhow::ensure!(
+        output.status.success(),
+        "git for-each-ref failed in {}: {}",
+        crate::approvals::render_path(git_dir),
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    Ok(output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Forget a workspace, snapshotting pending edits first. Returns jj's warning lines.
@@ -3828,13 +4456,13 @@ pub(crate) fn metaedit_author_in_workspace(
 /// Reads what jj has already recorded, so a caller that has just moved `@`
 /// itself learns the result of its own mutation and nothing else: no pending
 /// working-copy edit is folded in by the read.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct WorkspaceHeadRecord {
+pub struct WorkspaceHeadRecord {
     #[serde(deserialize_with = "jj_json::change_id")]
-    change_id: String,
+    pub change_id: String,
     #[serde(deserialize_with = "jj_json::commit_id")]
-    commit_id: String,
+    pub commit_id: String,
 }
 
 const TMPL_WORKSPACE_HEAD: &str =
@@ -3871,6 +4499,59 @@ fn workspace_head_id_once(
 /// find again later.
 pub fn workspace_head_change_id(ctx: &RepoContext, ws: &AssessedWorkspace) -> Result<String> {
     Ok(workspace_head_id(ctx, ws)?.change_id)
+}
+
+#[derive(Debug)]
+pub(crate) struct ChangedHead(String);
+
+impl fmt::Display for ChangedHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "workspace '{}' changed since this operation was planned; please retry",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ChangedHead {}
+
+const TMPL_WORKSPACE_COMMITS: &str =
+    r#"json({"name" => name, "commit_id" => self.target().commit_id()}) ++ "\n""#;
+
+/// Diagnose a failed guarded operand in one read, even for a two-workspace
+/// merge. Preserve the original error if we cannot establish a change.
+pub(crate) fn guard_failure(
+    ctx: &RepoContext,
+    heads: &[(&str, &str)],
+    error: anyhow::Error,
+) -> anyhow::Error {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Head {
+        name: String,
+        #[serde(deserialize_with = "jj_json::commit_id")]
+        commit_id: String,
+    }
+    if !error
+        .downcast_ref::<JjCommandError>()
+        .is_some_and(JjCommandError::empty_operand)
+    {
+        return error;
+    }
+    let current = run_jj_read(
+        ctx,
+        &["workspace", "list", "--template", TMPL_WORKSPACE_COMMITS],
+    )
+    .and_then(|out| jj_json::json_lines::<Head>(&out, "workspace heads"));
+    if let Ok(current) = current {
+        for &(name, id) in heads {
+            if !current.iter().any(|h| h.name == name && h.commit_id == id) {
+                return ChangedHead(crate::approvals::render_line(name)).into();
+            }
+        }
+    }
+    error
 }
 
 /// The exact commit id of a workspace's recorded `@`.
@@ -3967,9 +4648,8 @@ pub fn revision_facts(ctx: &RepoContext, change_id: &str) -> Result<Option<Revis
 /// Uses `current_dir(ws.root())` so the workspace's `@` is updated.
 /// Returns the change-id of the newly created merge revision.
 ///
-/// Runs without `--ignore-working-copy` so jj auto-snapshots pending edits
-/// into the current `@` before creating the merge. This is safe because
-/// `new_merge` is always the first `@`-mutation of its workspace.
+/// Each parent requires the planned commits in jj's own view, after
+/// its working-copy snapshot. A retry uses the same operands.
 ///
 /// The workspace check is the builder's identity proof, not `Path::exists()`,
 /// which would collapse every metadata error into "directory missing"; the
@@ -3977,26 +4657,46 @@ pub fn revision_facts(ctx: &RepoContext, change_id: &str) -> Result<Option<Revis
 pub fn new_merge(
     ctx: &RepoContext,
     ws: &AssessedWorkspace,
+    expected: &crate::jj_utils::WorkspaceHeadInfo,
+    other: Option<(&AssessedWorkspace, &crate::jj_utils::WorkspaceHeadInfo)>,
     parents: &[MutationRev],
     msg: &str,
     author: Option<&str>,
 ) -> Result<String> {
-    let mut args: Vec<&str> = vec!["new", "--message", msg, "--"];
-    args.extend(parents.iter().map(MutationRev::as_arg));
-    run_jj_inner(
-        ctx.env(),
-        jj_cmd_ws_wc(ctx, ws, OutputMode::Machine)?,
-        &args,
-    )?;
-    if let Some(a) = author {
-        metaedit_author_in_workspace(ctx, ws, a).context(crate::jj_utils::AfterChange)?;
+    let mut heads = vec![(ws.name(), expected.actual_commit.as_str())];
+    if let Some((target, head)) = other {
+        heads.push((target.name(), head.actual_commit.as_str()));
     }
-
+    crate::mutation_rev::refuse_id_shaped_refs(ctx)?;
+    guarded_new(ctx, ws, &heads, parents, msg, author)?;
     workspace_head_change_id(ctx, ws).context(crate::jj_utils::AfterChange)
 }
 
-/// Create a new commit on a specific revision in a specific workspace.
-/// Uses `current_dir(ws.root())` so the workspace's `@` is updated.
+/// Create a commit only if jj still sees every planned workspace head.
+pub(crate) fn guarded_new(
+    ctx: &RepoContext,
+    ws: &AssessedWorkspace,
+    heads: &[(&str, &str)],
+    parents: &[MutationRev],
+    msg: &str,
+    author: Option<&str>,
+) -> Result<()> {
+    let operands = parents
+        .iter()
+        .map(|p| p.guarded(heads))
+        .collect::<Result<Vec<_>>>()?;
+    let mut args = vec!["new", "--message", msg, "--"];
+    args.extend(operands.iter().map(String::as_str));
+    run_jj_ws_live(ctx, ws, &args, || {
+        crate::mutation_rev::refuse_id_shaped_refs(ctx)
+    })
+    .map_err(|e| guard_failure(ctx, heads, e))?;
+    if let Some(a) = author {
+        metaedit_author_in_workspace(ctx, ws, a).context(crate::jj_utils::AfterChange)?;
+    }
+    Ok(())
+}
+
 pub fn new_on_in_workspace(
     ctx: &RepoContext,
     ws: &AssessedWorkspace,
@@ -4041,23 +4741,40 @@ pub fn squash_into(
     from: &[MutationRev],
     into: &MutationRev,
     message: &str,
+    transfer_source: Option<(&str, &str)>,
 ) -> Result<String> {
     anyhow::ensure!(!from.is_empty(), "squash: no source revisions");
-    let from = crate::mutation_rev::union(from);
-    let cmd = jj_cmd(ctx, OutputMode::Machine)?;
+    let range = crate::mutation_rev::union(from);
+    let mut into = into.as_arg().to_owned();
+    let mut from = format!("({range}) ~ {into}");
+    let source_name = transfer_source.map(|(name, _)| name);
+    if let Some(held) = crate::jj_utils::workspace_ancestors(ctx, source_name)? {
+        // If anyone uses even one member, the intersection's ancestors
+        // include root. Subtracting their descendants empties both operands.
+        let exclude = format!(" ~ ((::(({range}) & {held}))::)");
+        from.push_str(&exclude);
+        into.push_str(&exclude);
+    }
+    // The source of a transfer stays registered, and has to be where it was
+    // when the range was read.
+    let source: Vec<_> = transfer_source.into_iter().collect();
+    let guard = crate::mutation_rev::only_while_on(&source)?;
+    from.push_str(&guard);
+    into.push_str(&guard);
     run_jj_mutation(
         ctx,
-        cmd,
+        jj_cmd(ctx, OutputMode::Machine)?,
         &[
             "squash",
             "--from",
             &from,
             "--into",
-            into.as_arg(),
+            &into,
             "--message",
             message,
         ],
     )
+    .map_err(|e| guard_failure(ctx, &source, e))
 }
 
 /// Fetch `(change_id, full_description)` pairs for a revset.
@@ -4162,14 +4879,30 @@ pub fn ensure_abandon_cap(count: usize) -> Result<()> {
 
 /// Abandon revisions. Enforces the safety cap as a backstop; callers that
 /// forget a workspace first check it earlier via [`ensure_abandon_cap`].
-pub fn abandon_revisions(ctx: &RepoContext, revs: &[MutationRev]) -> Result<()> {
+pub fn abandon_revisions(
+    ctx: &RepoContext,
+    revs: &[MutationRev],
+    empty_commit: Option<&str>,
+) -> Result<()> {
     if revs.is_empty() {
         return Ok(());
     }
     ensure_abandon_cap(revs.len())?;
-    let mut args = vec!["abandon", "--"];
-    args.extend(revs.iter().map(MutationRev::as_arg));
-    run_jj_mutation(ctx, jj_cmd(ctx, OutputMode::Machine)?, &args)?;
+    let mut guarded = format!("({})", crate::mutation_rev::union(revs));
+    if let Some(id) = empty_commit {
+        // A rewrite no longer selects the exact commit we found empty.
+        guarded.push_str(" & ");
+        guarded.push_str(MutationRev::commit(id)?.as_arg());
+    }
+    if let Some(held) = crate::jj_utils::workspace_ancestors(ctx, None)? {
+        guarded.push_str(" ~ ");
+        guarded.push_str(&held);
+    }
+    run_jj_mutation(
+        ctx,
+        jj_cmd(ctx, OutputMode::Machine)?,
+        &["abandon", "--", &guarded],
+    )?;
     Ok(())
 }
 
@@ -4533,10 +5266,7 @@ fn tracked_files_at_once(
     )
     .context("failed to run jj file list")?;
     if !output.status.success() {
-        anyhow::bail!(
-            "jj file list failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        return Err(JjCommandError::new(&["file", "list"], &output.stderr).into());
     }
     let stdout = String::from_utf8(output.stdout).context("invalid utf-8 in file list")?;
     parse_tracked_files(&stdout)
@@ -4828,11 +5558,8 @@ fn file_show_raw_once(
     )
     .with_context(|| format!("failed to run jj file show for {rel_path}"))?;
     if !output.status.success() {
-        anyhow::bail!(
-            "jj file show failed for {}: {}",
-            rel_path,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        return Err(JjCommandError::new(&["file", "show"], &output.stderr))
+            .with_context(|| format!("jj file show failed for {rel_path}"));
     }
     Ok(output.stdout)
 }
@@ -4994,12 +5721,9 @@ pub fn shortest_change_ids(ctx: &RepoContext, ids: &[&str]) -> Result<HashMap<St
 /// even when the follow-up work failed.
 #[derive(Debug)]
 pub struct StepProgress {
-    /// The step's stable change id, read back immediately after `jj new` and
-    /// before `metaedit`, which rewrites the commit but preserves the change
-    /// id, so one identifier covers both outcomes. `None` means the read-back
-    /// failed: the step exists, but ji cannot name it and so cannot safely
-    /// touch it again.
-    pub step_change: Option<String>,
+    /// The exact step, including any author edit by ji. Without its commit
+    /// id a hook's edits and a rebase would look like the original step.
+    pub step: Option<WorkspaceHeadRecord>,
     /// The first failure after `jj new` succeeded: the read-back or the
     /// author `metaedit`.
     pub after_new: Option<anyhow::Error>,
@@ -5018,26 +5742,17 @@ pub fn progress_workspace(
         &["new", "--message", msg],
     )?;
 
-    // Read the identity back before `metaedit`, not after: metaedit is the
-    // next thing that can fail, and a step ji cannot name is a step it must
-    // leave alone.
-    let (step_change, mut after_new) = match workspace_head_change_id(ctx, ws) {
-        Ok(id) => (Some(id), None),
-        Err(e) => (
-            None,
-            Some(e.context("read back the new revision's change id")),
-        ),
+    // Record the final commit after any author rewrite. Even when that
+    // rewrite fails, the caller still needs to account for a successful new.
+    let mut after_new = author.and_then(|a| metaedit_author_in_workspace(ctx, ws, a).err());
+    let step = match workspace_head_id(ctx, ws) {
+        Ok(head) => Some(head),
+        Err(e) => {
+            after_new.get_or_insert_with(|| e.context("read back the new revision's identity"));
+            None
+        }
     };
-    if let Some(a) = author
-        && let Err(e) = metaedit_author_in_workspace(ctx, ws, a)
-    {
-        // Keep the first failure; both leave the same residue.
-        after_new.get_or_insert(e);
-    }
-    Ok(StepProgress {
-        step_change,
-        after_new,
-    })
+    Ok(StepProgress { step, after_new })
 }
 
 #[cfg(test)]
@@ -5115,7 +5830,7 @@ mod tests {
             },
             |ctx, _| {
                 let rev = MutationRev::change(&"k".repeat(32))?;
-                squash_into(ctx, std::slice::from_ref(&rev), &rev, "message").map(|_| ())
+                squash_into(ctx, std::slice::from_ref(&rev), &rev, "message", None).map(|_| ())
             },
         ];
         for (index, call) in calls.into_iter().enumerate() {
@@ -5369,11 +6084,19 @@ mod tests {
             ),
             (
                 TMPL_LOCAL_BOOKMARKS,
-                r#"json({"bookmarks" => local_bookmarks.map(|b| b.name())}) ++ "\n""#,
+                r#"json({"bookmarks" => local_bookmarks.map(|b| b.name()), "divergent" => self.divergent()}) ++ "\n""#,
             ),
             (
                 TMPL_BOOKMARK_HITS,
                 r#"json({"bookmarks" => local_bookmarks, "change_id" => change_id}) ++ "\n""#,
+            ),
+            (
+                TMPL_RECORDED_REFS,
+                r#"json({"bookmarks" => remote_bookmarks, "tags" => remote_tags}) ++ "\n""#,
+            ),
+            (
+                TMPL_WORKSPACE_COMMITS,
+                r#"json({"name" => name, "commit_id" => self.target().commit_id()}) ++ "\n""#,
             ),
             (
                 TMPL_WORKSPACE_HEAD,
@@ -5402,7 +6125,7 @@ mod tests {
             (OP_ID_TEMPLATE, r#"json({"id" => id}) ++ "\n""#),
             (
                 OP_SCAN_TEMPLATE,
-                r#"json({"id" => id, "snapshot" => self.snapshot()}) ++ "\n""#,
+                r#"json({"id" => id, "snapshot" => self.snapshot(), "description" => self.description()}) ++ "\n""#,
             ),
             (
                 OP_LOG_TEMPLATE,
@@ -5435,8 +6158,9 @@ mod tests {
         // and the test-module files under `tests/` directories.
         // A new site must be classified here and covered by a shape assertion:
         // this table's templates, jj_utils::utility_json_templates_match_record_fields,
-        // or graph::linearity_json_records_fail_soft_and_match_the_template.
-        // The graph marker and raw file-show bytes are the two non-JSON-lines cases.
+        // or graph::linearity_json_records_fail_closed_and_match_the_template.
+        // The graph render, plain-text graph cross-check, raw file show, and
+        // empty reconciliation render are the four non-JSON-lines cases.
         let template_flag = format!("{:?}", "--template");
         for (path, source) in production_sources() {
             if path.components().any(|c| c.as_os_str() == "tests") {
@@ -5446,8 +6170,8 @@ mod tests {
                 .split_once("\n#[cfg(test)]\nmod ")
                 .map_or(source.as_str(), |(production, _)| production);
             let expected = match path.file_name().and_then(|name| name.to_str()) {
-                Some("jujutsu.rs") => 30,
-                Some("jj_utils.rs") => 13,
+                Some("jujutsu.rs") => 34,
+                Some("jj_utils.rs") => 15,
                 Some("graph.rs") => 1,
                 Some("mutation_rev.rs") => 2,
                 _ => 0,
@@ -5711,6 +6435,22 @@ mod tests {
         );
         assert_eq!(candidates[0].last_touched, Some(17));
         assert!(candidates[1].root.is_none());
+    }
+
+    #[test]
+    fn root_repair_commands_take_exactly_one_workspace_name() {
+        for (name, arg) in [
+            ("alpha beta", "--name 'alpha beta'"),
+            ("-dash", "--name=-dash"),
+        ] {
+            let text = RootUnrenderable.diagnostic(name);
+            assert!(text.contains(&format!("jj workspace root {arg}")), "{text}");
+        }
+        let text = RootUnrenderable.diagnostic("a\nb");
+        assert!(
+            !text.contains("jj workspace root") && !text.contains('\n'),
+            "{text}"
+        );
     }
 
     #[test]
@@ -6182,7 +6922,7 @@ mod tests {
     fn scan_record(id: &str, is_snapshot: bool) -> String {
         format!(
             "{}\n",
-            serde_json::json!({"id": id, "snapshot": is_snapshot})
+            serde_json::json!({"id": id, "snapshot": is_snapshot, "description": ""})
         )
     }
 
@@ -6190,8 +6930,10 @@ mod tests {
     fn operation_readers_accept_json_objects_and_validate_parent_arrays() {
         let id = op_id('a');
         let parent = op_id('b');
-        let scan = serde_json::json!({"id": id, "snapshot": true});
-        assert!(scan_only_snapshots(&scan.to_string(), &OpHeadId::parse(&id).unwrap()).unwrap());
+        let scan = scan_record(&id, true);
+        assert!(
+            scan_only_routine_ops(&scan, &OpHeadId::parse(&id).unwrap(), OpScan::History).unwrap()
+        );
         let log = serde_json::json!({"id": id, "description": "desc\n\u{1e}\u{1f}", "snapshot": true, "current": true, "attributes": "args\nforged", "time": "15:15"});
         assert_eq!(
             parse_op_log_records(&log.to_string()).unwrap()[0].description,
@@ -6318,7 +7060,7 @@ mod tests {
         env.jj(&root, &["git", "init", "--no-colocate"]);
         let forged = format!(
             "work\x1e\x1f\n{}",
-            serde_json::json!({"id": op_id('a'), "snapshot": true})
+            serde_json::json!({"id": op_id('a'), "snapshot": true, "description": ""})
         );
         env.jj(&root, &["describe", "--message", &forged]);
         let root = std::fs::canonicalize(root).unwrap();
@@ -6351,8 +7093,8 @@ mod tests {
         assert_eq!(stale.len(), ops.len());
         assert_eq!(stale[0].id, head);
         assert_eq!(stale[0].parents, [ops[1].id.clone()]);
-        assert!(only_snapshots_since(&ctx, &head, 100).unwrap());
-        assert!(!only_snapshots_since(&ctx, &ops[1].id, 100).unwrap());
+        assert!(only_routine_ops_since(&ctx, &head, 100).unwrap());
+        assert!(!only_routine_ops_since(&ctx, &ops[1].id, 100).unwrap());
     }
 
     #[test]
@@ -6648,7 +7390,7 @@ mod tests {
             scan_record(&op_id('b'), true),
             scan_record(expected.as_str(), true)
         );
-        let error = scan_only_snapshots(&output, &expected).unwrap_err();
+        let error = scan_only_routine_ops(&output, &expected, OpScan::Protection).unwrap_err();
         assert!(
             format!("{error:#}").contains("invalid JSON record at line 2"),
             "{error:#}"
@@ -6660,29 +7402,64 @@ mod tests {
         let expected = OpHeadId::parse(&op_id('a')).unwrap();
         let tail = scan_record(expected.as_str(), true);
         for (bad, guard) in [
-            (serde_json::json!({"id": op_id('b')}), "missing field"),
             (
-                serde_json::json!({"id": op_id('b'), "snapshot": true, "extra": true}),
+                serde_json::json!({"id": op_id('b'), "description": ""}),
+                "missing field",
+            ),
+            (
+                serde_json::json!({"id": op_id('b'), "snapshot": true}),
+                "missing field",
+            ),
+            (
+                serde_json::json!({"id": op_id('b'), "snapshot": true, "description": "", "extra": true}),
                 "unknown field",
             ),
             (
-                serde_json::json!({"id": op_id('b'), "snapshot": "true"}),
+                serde_json::json!({"id": op_id('b'), "snapshot": "true", "description": ""}),
                 "expected a boolean",
             ),
             (
-                serde_json::json!({"id": "@", "snapshot": true}),
+                serde_json::json!({"id": "@", "snapshot": true, "description": ""}),
                 "operation id",
             ),
             (
-                serde_json::json!({"id": "A".repeat(128), "snapshot": true}),
+                serde_json::json!({"id": "A".repeat(128), "snapshot": true, "description": ""}),
                 "operation id",
             ),
         ] {
-            let error = scan_only_snapshots(&format!("{bad}\n{tail}"), &expected).unwrap_err();
+            let error =
+                scan_only_routine_ops(&format!("{bad}\n{tail}"), &expected, OpScan::Protection)
+                    .unwrap_err();
             assert!(format!("{error:#}").contains(guard), "{error:#}");
         }
-        let error = scan_only_snapshots("", &expected).unwrap_err();
+        let error = scan_only_routine_ops("", &expected, OpScan::Protection).unwrap_err();
         assert!(error.to_string().contains("no records"), "{error:#}");
+    }
+
+    #[test]
+    fn operation_scan_accepts_only_the_exact_git_export_description() {
+        let expected = OpHeadId::parse(&op_id('a')).unwrap();
+        for (description, routine) in [
+            ("export git refs", true),
+            ("import git refs", false),
+            ("import git head", false),
+            ("before export git refs", false),
+            ("export git refs\nmore work", false),
+        ] {
+            let middle = serde_json::json!({
+                "id": op_id('b'), "snapshot": false, "description": description,
+            });
+            let output = format!(
+                "{}{middle}\n{}",
+                scan_record(&op_id('c'), true),
+                scan_record(expected.as_str(), false)
+            );
+            assert_eq!(
+                scan_only_routine_ops(&output, &expected, OpScan::Protection).unwrap(),
+                routine,
+                "{description:?}"
+            );
+        }
     }
 
     #[test]
@@ -6698,8 +7475,12 @@ mod tests {
             scan_record(expected.as_str(), false),
         );
         assert!(
-            scan_only_snapshots(&snapshots_only, &expected).unwrap(),
-            "reaching the expected head across snapshots is the authorizing case"
+            scan_only_routine_ops(&snapshots_only, &expected, OpScan::Protection).unwrap(),
+            "the protection recheck accepts its own snapshots"
+        );
+        assert!(
+            !scan_only_routine_ops(&snapshots_only, &expected, OpScan::History).unwrap(),
+            "a restore would take those edits back"
         );
 
         let real_work = format!(
@@ -6708,13 +7489,13 @@ mod tests {
             scan_record(expected.as_str(), false),
         );
         assert!(
-            !scan_only_snapshots(&real_work, &expected).unwrap(),
-            "a non-snapshot operation between the two stops the scan"
+            !scan_only_routine_ops(&real_work, &expected, OpScan::Protection).unwrap(),
+            "an operation other than a snapshot or Git export stops the scan"
         );
 
         let absent = format!("{}{}", scan_record(&other, true), scan_record(&third, true));
         assert!(
-            !scan_only_snapshots(&absent, &expected).unwrap(),
+            !scan_only_routine_ops(&absent, &expected, OpScan::Protection).unwrap(),
             "not found within the limit is the fail-closed answer, not an error"
         );
     }
@@ -6727,7 +7508,7 @@ mod tests {
             scan_record(&op_id('b'), true),
             scan_record(expected.as_str(), true)
         );
-        let error = scan_only_snapshots(&raw, &expected).unwrap_err();
+        let error = scan_only_routine_ops(&raw, &expected, OpScan::Protection).unwrap_err();
         assert!(error.to_string().contains("empty record"), "{error:#}");
         let raw = format!(
             "{}\n{}",
@@ -6742,7 +7523,10 @@ mod tests {
     fn operation_json_records_allow_a_missing_final_newline() {
         let expected = OpHeadId::parse(&op_id('a')).unwrap();
         let raw = scan_record(expected.as_str(), true);
-        assert!(scan_only_snapshots(raw.trim_end_matches('\n'), &expected).unwrap());
+        assert!(
+            scan_only_routine_ops(raw.trim_end_matches('\n'), &expected, OpScan::Protection)
+                .unwrap()
+        );
         let raw = op_log_record(expected.as_str(), "one", false, true);
         assert_eq!(
             parse_op_log_records(raw.trim_end_matches('\n'))
@@ -6759,8 +7543,10 @@ mod tests {
     fn operation_flags_must_be_json_booleans() {
         let expected = OpHeadId::parse(&op_id('a')).unwrap();
         for value in [" true", "true ", "\ntrue", "false"] {
-            let record = serde_json::json!({"id": expected.as_str(), "snapshot": value});
-            let error = scan_only_snapshots(&record.to_string(), &expected).unwrap_err();
+            let record =
+                serde_json::json!({"id": expected.as_str(), "snapshot": value, "description": ""});
+            let error = scan_only_routine_ops(&record.to_string(), &expected, OpScan::Protection)
+                .unwrap_err();
             assert!(
                 format!("{error:#}").contains("expected a boolean"),
                 "{error:#}"
@@ -6788,7 +7574,7 @@ mod tests {
         let expected = OpHeadId::parse(&"a".repeat(OP_ID_HEX_LEN)).unwrap();
         let trailing_garbage = format!("{}garbage\n", scan_record(expected.as_str(), true));
         assert!(
-            scan_only_snapshots(&trailing_garbage, &expected).is_err(),
+            scan_only_routine_ops(&trailing_garbage, &expected, OpScan::Protection).is_err(),
             "a record after the expected id must still be read"
         );
     }
@@ -7130,6 +7916,72 @@ mod tests {
         )
         .unwrap();
         (env, ctx, base)
+    }
+
+    #[test]
+    fn retry_requires_the_primary_internal_error_and_two_short_operation_ids() {
+        let message = "Internal error: The repo was loaded at operation 0123456789ab, \
+            which seems to be a sibling of the working copy's operation cdef12345678";
+        let matches = |stderr: &str| {
+            JjCommandError::for_test(&["new", "--message", message], stderr).sibling_operation()
+        };
+        assert!(matches(&format!(
+            "Concurrent modification detected\n{message}\nHint: recover"
+        )));
+        for other in [
+            String::new(),
+            format!("Error:\n{message}"),
+            format!("Internal error: another failure\n{message}"),
+            format!("Config error: unavailable\n{message}"),
+            format!("Hint: {message}"),
+            format!("Caused by:\n{message}"),
+            message.replace("Internal error:", "Error:"),
+            message.replace("0123456789ab", "0123456789"),
+            message.replace("cdef12345678", "cdef1234567g"),
+            format!("{message} trailing text"),
+        ] {
+            assert!(!matches(&other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn diverged_heads_require_the_primary_jj_diagnostic() {
+        let message = r#"The "@" expression resolved to more than one operation"#;
+        let check = |stderr: &str| {
+            diverged_op_heads(&classify_jj_nonzero(
+                &["log", "--revision", message],
+                stderr.as_bytes(),
+            ))
+        };
+        assert!(check(&format!(
+            "Warning: note\nError: {message}\nHint: choose one"
+        )));
+        assert!(!check("Error: invalid revision"));
+        assert!(!check(&format!("Error: other\nHint: {message}")));
+        assert!(!check(&format!("Internal error: other\nError: {message}")));
+        assert!(!check(&format!("Error: path {message}")));
+        assert!(!diverged_op_heads(&anyhow::anyhow!("{message}")));
+    }
+
+    #[test]
+    fn retry_diverged_heads_preserves_the_last_read_error() {
+        let (_env, ctx, _) = config_policy_fixture();
+        let attempts = std::cell::Cell::new(0);
+        let err = read_reconciling::<()>(&ctx, || {
+            let n = attempts.get() + 1;
+            attempts.set(n);
+            Err(classify_jj_nonzero(
+                &["log"],
+                br#"Error: The "@" expression resolved to more than one operation"#,
+            )
+            .context(format!("read {n}")))
+        })
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            r#"read 5: jj log failed: Error: The "@" expression resolved to more than one operation"#
+        );
+        assert_eq!(attempts.get(), 5);
     }
 
     fn command_env(cmd: &Command, key: &str) -> Option<String> {
@@ -7605,6 +8457,170 @@ mod tests {
         let hits = parse_bookmark_hits(&out, "t").unwrap();
         assert_eq!(hits.len(), 1, "one bookmark must stay one bookmark");
         assert_eq!(hits[0].name, hostile, "and its name must arrive whole");
+    }
+
+    #[test]
+    fn git_refs_parse_by_jjs_rules() {
+        let parsed = |full: &str| GitRef::parse(full).map(|r| (r.kind, r.remote, r.name));
+        for (full, kind, remote, name) in [
+            ("refs/heads/feat/x", GitRefKind::Branch, "git", "feat/x"),
+            ("refs/tags/HEAD", GitRefKind::Tag, "git", "HEAD"),
+            ("refs/remotes/up/a/b", GitRefKind::RemoteBranch, "up", "a/b"),
+        ] {
+            assert_eq!(
+                parsed(full),
+                Some((kind, remote.to_string(), name.to_string()))
+            );
+            assert_eq!(GitRef::parse(full).unwrap().full_name(), full);
+        }
+        for ignored in [
+            "refs/heads/HEAD",
+            "refs/remotes/up/HEAD",
+            "refs/remotes/git/x",
+            "refs/remotes/up",
+            "refs/notes/x",
+        ] {
+            assert_eq!(parsed(ignored), None, "{ignored}");
+        }
+    }
+
+    /// Run `script` in the fixture's shell with `GIT_DIR` naming the
+    /// repository's Git directory.
+    fn git_script(env: &ji_test_support::TestEnv, ctx: &RepoContext, script: &str) {
+        let git_dir = git_dir(ctx).unwrap();
+        let out = env
+            .audited_utility(
+                Path::new("/bin/sh"),
+                env.path(),
+                &[
+                    "-ec",
+                    &format!("git() {{ command git --git-dir \"$0\" \"$@\"; }}; {script}"),
+                    git_dir.to_str().unwrap(),
+                ],
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Pending follows what jj would import, not what Git holds: a ref jj has
+    /// recorded at the same commit is not pending, for branches and for both
+    /// forms of tag, and moving it makes it pending again.
+    #[test]
+    fn only_refs_jj_has_not_recorded_at_their_commit_are_pending() {
+        let (env, ctx, _) = local_bookmark_fixture(false);
+        let pending = || {
+            let mut names: Vec<String> = pending_git_refs(&ctx, |_| true)
+                .unwrap()
+                .iter()
+                .map(GitRef::full_name)
+                .collect();
+            names.sort();
+            names
+        };
+        env.jj(ctx.root(), &["git", "export"]);
+        assert_eq!(pending(), Vec::<String>::new());
+
+        let annotated =
+            "git -c user.name=T -c user.email=t@example.invalid tag --force --annotate --message m";
+        git_script(
+            &env,
+            &ctx,
+            &format!(
+                "git branch side main; git tag light main; {annotated} heavy main; \
+                 git tag blob \"$(echo x | git hash-object -w --stdin)\""
+            ),
+        );
+        let all = ["refs/heads/side", "refs/tags/heavy", "refs/tags/light"];
+        assert_eq!(pending(), all, "a tag that names no commit is ignored");
+        env.jj(ctx.root(), &["git", "import"]);
+        assert_eq!(pending(), Vec::<String>::new());
+
+        git_script(
+            &env,
+            &ctx,
+            &format!(
+                "git branch --force side main~1; git tag --force light main~1; \
+                 {annotated} heavy main~1"
+            ),
+        );
+        assert_eq!(pending(), all);
+    }
+
+    /// A ref whose object is missing does not stop reads that do not want it.
+    #[test]
+    fn a_broken_git_ref_does_not_stop_the_read() {
+        let (_env, ctx, _) = local_bookmark_fixture(false);
+        let heads = git_dir(&ctx).unwrap().join("refs/heads");
+        std::fs::create_dir_all(&heads).unwrap();
+        std::fs::write(heads.join("broken"), format!("{}\n", "b".repeat(40))).unwrap();
+        assert_eq!(pending_git_refs(&ctx, |r| r.name == "x").unwrap(), []);
+    }
+
+    /// A Git read that fails is an error, never "nothing pending".
+    #[test]
+    fn a_failed_git_read_is_an_error() {
+        let (_env, ctx, _) = local_bookmark_fixture(false);
+        assert_eq!(pending_git_refs(&ctx, |_| true).unwrap(), []);
+        std::fs::remove_file(git_dir(&ctx).unwrap().join("HEAD")).unwrap();
+        let error = pending_git_refs(&ctx, |_| true).expect_err("Git cannot open the directory");
+        assert!(format!("{error:#}").contains("git"), "{error:#}");
+    }
+
+    /// Git refuses to start in a deleted directory unless it is sent elsewhere.
+    /// The working directory is process-wide, so instead of ji's own, the
+    /// fixture's `git` moves into a directory it then deletes and runs the real
+    /// one with the arguments it was given.
+    #[test]
+    fn the_git_read_works_when_the_working_directory_was_deleted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (env, ctx, _) = local_bookmark_fixture(false);
+        let bin = env.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gone = env.path().join("gone");
+        let shim = bin.join("git");
+        let old_path = env.env_map()[std::ffi::OsStr::new("PATH")]
+            .to_str()
+            .unwrap();
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nmkdir '{0}' && cd '{0}' && rmdir '{0}' || exit 99\n\
+                 PATH='{old_path}'\nexec git \"$@\"\n",
+                gone.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The premise: without `-C`, Git fails there.
+        let bare = env
+            .audited_utility(&shim, env.path(), &["--git-dir", "/", "for-each-ref"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&bare.stderr).contains("current working directory"),
+            "{bare:?}"
+        );
+
+        env.jj(ctx.root(), &["git", "export"]);
+        git_script(&env, &ctx, "git branch side main");
+        let mut vars = env.env_map().clone();
+        vars.insert(
+            "PATH".into(),
+            format!("{}:{old_path}", bin.display()).into(),
+        );
+        let ctx = RepoContext::anchor_between_with_env(
+            ctx.root(),
+            ctx.root(),
+            JjEnv::exact(vars, env.tmp_dir().to_path_buf()),
+        )
+        .unwrap();
+        let pending = pending_git_refs(&ctx, |r| r.name == "side").unwrap();
+        assert_eq!(pending.len(), 1);
     }
 
     fn local_bookmark_fixture(conflicted: bool) -> (ji_test_support::TestEnv, RepoContext, String) {
@@ -8633,12 +9649,123 @@ mod tests {
             }
         }
 
-        let jj_utils = source_of("src/jj_utils.rs");
-        assert_interleaved(
-            &code_of(&jj_utils, "pub fn ensure_ji_dir("),
-            "target.prove()",
-            &["create_dir_all", "create_new(true)", "write_all"],
+        // Everything under `.ji` goes through `StateDir`, whose filesystem calls
+        // are each one syscall on an open directory. `src/state_dir.rs` also
+        // breaks the workspace at every proof in turn; this pins that no call
+        // is added without one, and that none resolves a pathname.
+        let state_dir = source_of("src/state_dir.rs");
+        let (state_dir, _) = state_dir
+            .split_once("\n#[cfg(test)]\nmod ")
+            .expect("state_dir has tests");
+        for (decl, guard, steps) in [
+            ("fn create_child(", "target.prove()?", &["mkdirat("][..]),
+            ("fn open_child(", "target.prove()?", &["openat("]),
+            ("fn entry(", "self.target.prove()?", &["statat("]),
+            ("fn read(", "self.target.prove()?", &["openat("]),
+            ("fn append(", "self.target.prove()?", &["openat("]),
+            (
+                "fn fill_if_empty(",
+                "self.target.prove()?",
+                &["openat(", "write_bytes("],
+            ),
+            ("fn create_exclusive(", "self.target.prove()?", &["openat("]),
+            (
+                "fn create_in_place(",
+                "self.target.prove()?",
+                &["write_bytes("],
+            ),
+            ("fn create_new(", "self.target.prove()?", &["rename_new("]),
+            ("fn replace(", "self.target.prove()?", &["renameat("]),
+            ("fn discard(", "self.target.prove()", &["unlinkat("]),
+        ] {
+            assert_interleaved(&code_of(state_dir, decl), guard, steps);
+        }
+        for (call, sites) in [
+            ("mkdirat(", 1),
+            ("openat(", 5),
+            ("statat(", 1),
+            ("renameat(", 1),
+            // Each definition, its calls, and the syscall inside.
+            ("rename_new(", 2),
+            ("renameat_with(", 1),
+            ("write_bytes(", 3),
+            ("write_all(", 1),
+            ("unlinkat(", 1),
+        ] {
+            assert_eq!(
+                count_in_code(state_dir, call),
+                sites,
+                "a new `{call}` in state_dir.rs needs its own proof and an entry above"
+            );
+        }
+        assert_eq!(
+            count_in_code(state_dir, "NOFOLLOW_ANY"),
+            count_in_code(state_dir, "openat("),
+            "every open refuses a link"
         );
+        let bare_calls = [
+            "fs::read",
+            "fs::write",
+            "fs::rename",
+            "fs::create_dir",
+            "fs::remove_file",
+            "File::open",
+            "File::create",
+            "File::options",
+            "OpenOptions",
+        ];
+        for bare in bare_calls {
+            assert_eq!(count_in_code(state_dir, bare), 0, "found `{bare}`");
+        }
+        // Nothing else spells a path into `.ji`. A file with a legitimate use
+        // is named here with its count.
+        let exceptions = [
+            // The stale-diff walk skips the entry of that name.
+            ("src/jujutsu.rs", 1),
+            // Where a nested workspace goes. jj creates it by pathname, so its
+            // path is built and checked there; `StateDir` makes what is above it.
+            ("src/commands/create.rs", 1),
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (path, source) in production_sources() {
+            let file = path.strip_prefix(root).unwrap().to_str().unwrap();
+            if file == "src/state_dir.rs" || file.starts_with("src/tui/tests/") {
+                continue;
+            }
+            let code = source
+                .split_once("\n#[cfg(test)]\nmod ")
+                .map_or(source.as_str(), |(production, _)| production);
+            let found: usize = ["\".ji\"", "\".ji/", "/.ji\"", "/.ji/"]
+                .iter()
+                .map(|literal| count_in_code(code, literal))
+                .sum();
+            let allowed = exceptions
+                .iter()
+                .find(|(name, _)| *name == file)
+                .map_or(0, |(_, count)| *count);
+            assert_eq!(
+                found, allowed,
+                "{file} spells a path into `.ji`; use `StateDir`"
+            );
+        }
+        let workspace = source_of("src/workspace_link.rs");
+        for (decl, guard) in [
+            (
+                "pub fn open_workspace_root(",
+                "self.ensure_workspace(workspace)?",
+            ),
+            ("pub fn open_root(", "self.ensure_current()?"),
+            ("pub fn open_repo_dir(", "self.repo_dir()?"),
+            (
+                "pub fn open_current_workspace(",
+                "self.ensure_current_workspace()?",
+            ),
+        ] {
+            assert_interleaved(&code_of(&workspace, decl), guard, &["open_retained("]);
+        }
+        let open_retained = code_of(&workspace, "fn open_retained(");
+        assert!(open_retained.contains("fstat(&fd)"));
+        assert!(open_retained.contains("same_object(retained)"));
 
         // `read_op_heads` walks a directory, so it holds two filesystem steps
         // with two different proof spellings: `repo_dir()` proves before the
@@ -8706,12 +9833,22 @@ mod tests {
             "and must assign only on success, at exactly one site"
         );
 
-        let history = source_of("src/action_history.rs");
-        assert_interleaved(
-            &code_of(&history, "pub fn save("),
-            "ctx.ensure_current()?",
-            &["fs::write", "fs::rename"],
-        );
+        // The callers hold no path into `.ji` of their own.
+        for (file, decl) in [
+            ("src/action_history.rs", "pub fn load("),
+            ("src/action_history.rs", "pub fn save("),
+            (
+                "src/tui/update_stale_dialog.rs",
+                "fn write_one_diff_inline(",
+            ),
+            ("src/subprocess_log.rs", "fn init_repo_relative_with("),
+        ] {
+            let body = code_of(&source_of(file), decl);
+            assert!(body.contains("StateDir::open"), "{file}: `{decl}`");
+            for bare in ["fs::", "File::", "OpenOptions"] {
+                assert!(!body.contains(bare), "{file}: `{decl}` uses `{bare}`");
+            }
+        }
 
         // The workspace half.
         let hooks = source_of("src/hooks.rs");
@@ -8807,39 +9944,15 @@ mod tests {
         assert!(
             content.find("open_stale_disk_file(").unwrap() < content.find("read_to_end").unwrap()
         );
-        let workspace = source_of("src/workspace_link.rs");
-        let open_root = code_of(&workspace, "pub fn open_workspace_root(");
-        assert_interleaved(&open_root, "self.ensure_workspace(workspace)?", &["open("]);
-        assert!(open_root.contains("fstat(&fd)"));
-        assert!(open_root.contains("same_object(&workspace.identity)"));
 
-        // The logger has two guard points: the `.ji` directory (via
-        // `ensure_ji_dir`) and the file open. The second is pinned in
-        // `init_repo_relative_with`, because that is where `open` is called; a
-        // proof in a function that does not open the file pins nothing about
-        // the open.
+        // The logger's proofs are `StateDir`'s, the one before the file open
+        // included, so production must reach the function that uses it.
         let log = source_of("src/subprocess_log.rs");
         let entry = code_of(&log, "pub(crate) fn init_repo_relative(");
         assert_eq!(
             entry.split_whitespace().collect::<String>(),
-            "{init_repo_relative_with(intent(),ctx,open)}",
-            "production must delegate with its real intent and opener"
-        );
-        let outer = code_of(&log, "fn init_repo_relative_with(");
-        let prepared = outer
-            .find("prepare_repo_relative(")
-            .expect("prepares the path");
-        let guard = outer
-            .find("ensure_current_workspace()")
-            .expect("re-proves before the open");
-        let opened = outer.find("open(").expect("opens the log");
-        assert!(
-            prepared < guard && guard < opened,
-            "validate before the file open, in the function that opens it"
-        );
-        assert!(
-            code_of(&log, "fn prepare_repo_relative(").contains("ensure_ji_dir"),
-            "the directory guard rides ensure_ji_dir"
+            "{init_repo_relative_with(intent(),ctx,install)}",
+            "production must delegate with its real intent and installer"
         );
     }
 
@@ -9258,15 +10371,20 @@ mod tests {
         // (b) Live/snapshot wrapper tripwire. Function names only; the `(`
         // is appended at runtime so the table doesn't count itself.
         let expected: &[(&str, usize)] = &[
-            ("snapshot_ws", 12),
+            ("snapshot_ws", 11),
+            // Def + snapshot_ws, guarded_new, and edit_workspace_head.
             ("run_jj_ws_live", 4),
+            // Def + step_head and describe_empty_merge.
+            ("run_jj_ws_live_once", 3),
+            // Def + run_jj_ws_live and create_workspace.
+            ("run_live_retrying", 3),
             // Def + `jj_cmd_wc`-built commands (op_restore, create_workspace,
             // split_revision, update_stale, is_working_copy_stale) + the two
             // builder-guard assertions.
             ("jj_cmd_wc", 8),
             // Def + fourteen production calls (`jj_read_cmd`'s delegation, `run_jj`,
             // the graph render and its cross-check, both forgets,
-            // `rebase_source`, `squash_into`, four bookmark mutations,
+            // `rebase_source`, `squash_into`, three bookmark symbol mutations and one delete,
             // `abandon_revisions`, `export_git_refs`) + two builder-guard assertions +
             // two TestEnv builders in the recovery tests. Machine reads go
             // through `jj_read_cmd`.
@@ -9280,18 +10398,18 @@ mod tests {
             ("run_jj_warning_lines", 2),
             ("export_git_refs", 2),
             ("anchor_colocated", 2),
-            // Def + `jj_cmd_ws_wc`-built commands (snapshot_ws,
-            // run_jj_ws_live, new_merge,
+            // Def + `jj_cmd_ws_wc`-built commands (run_jj_ws_live, run_jj_ws_live_once,
             // is_workspace_stale, update_workspace_stale) + the two
             // builder-guard assertions.
-            ("jj_cmd_ws_wc", 8),
-            // Definition + four callers (`jj_read_cmd_ws`'s delegation and the
+            ("jj_cmd_ws_wc", 7),
+            // Definition + five callers (`jj_read_cmd_ws`'s delegation, the
             // three ignore-WC mutations: metaedit, new_on_in_workspace,
-            // progress_workspace) + three guard fixtures. The recorded-state
+            // progress_workspace, and `resolve_user_revision`, which needs the
+            // user's config) + three guard fixtures. The recorded-state
             // reads (workspace_head_id, tracked_files_at, file_show_raw; scan and
             // save share the last, pinned to the preview commit) use
             // `jj_read_cmd_ws`.
-            ("jj_cmd_ws", 8),
+            ("jj_cmd_ws", 9),
             ("is_workspace_stale", 7),
             ("stale_workspace_names", 3),
             // Also the in-crate ABA unwind fixture's post-add source repair.
@@ -9304,8 +10422,8 @@ mod tests {
             // own and passing every count above. Six here (`jj_cmd_at`,
             // `jj_cmd_wc`, `jj_cmd_ws`, `jj_cmd_ws_wc`, `JjEnv::apply`, and
             // `version_command`'s gated-command directory; bootstrap receives
-            // its cwd from the environment) plus two in `hooks.rs` for the hook
-            // subprocesses. A new one is either a jj command escaping its
+            // its cwd from the environment) plus one in `hooks::prepare_hook`,
+            // shared by both hook phases. A new one is either a jj command escaping its
             // builder's cwd or a new non-jj subprocess; both need classifying
             // before the count moves.
             //
@@ -9314,7 +10432,7 @@ mod tests {
             // pinning `::current_dir(` would also count the six unrelated
             // `std::env::current_dir()` sites. A tripwire against drift, not a
             // proof.
-            (".current_dir", 8),
+            (".current_dir", 7),
             // Anchoring-only bare-path builder: the definition, `jj_cmd`'s
             // delegation (which keeps the raw `Command::new` count at 6, per
             // (a) above), and `default_workspace_root_via`, the one caller that

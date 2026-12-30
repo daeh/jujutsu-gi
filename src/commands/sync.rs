@@ -53,6 +53,17 @@ pub fn sync_with_info(
     params: &SyncParams<'_>,
     info: &SyncModeInfo,
 ) -> Result<operations::SyncOutcome> {
+    sync_with_undo(params, info, &mut None)
+}
+
+/// Return the recovery point alongside the result, even on partial failure.
+/// A refusal before the first change has no undo entry.
+pub(crate) fn sync_with_undo(
+    params: &SyncParams<'_>,
+    info: &SyncModeInfo,
+    undo_start: &mut Option<jujutsu::OpHeadId>,
+) -> Result<operations::SyncOutcome> {
+    *undo_start = None;
     let ctx = params.ctx;
 
     // Freeze the bookmark plan up front, from the same info the preview was
@@ -211,5 +222,6 @@ pub fn sync_with_info(
             }
         })
     })();
+    *undo_start = fresh.recovery.undo_start();
     super::attach_git_export(ctx, super::attach_advisories(outcome, advisories))
 }

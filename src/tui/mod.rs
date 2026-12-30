@@ -108,6 +108,7 @@ struct PendingForget {
 
 /// What `Mode::ConfirmRemoveFiles` asks about once a close has run.
 struct RemovePrompt {
+    name: String,
     /// The workspace directory, retained by close before it forgot the
     /// workspace. The prompt sits between the decision and the deletion, so
     /// what is held has to be able to prove the pathname still leads to the
@@ -687,8 +688,12 @@ struct ConfirmClose {
 enum Authorize {
     /// The undo/redo request: authorized at `expected` (the history's last
     /// recorded head) when the head the job resolves equals it or only
-    /// snapshots intervened; otherwise the job asks.
-    History { expected: OpHeadId },
+    /// Git exports intervened. Undo applies the same rule to
+    /// any gap between the selected action and the one already undone.
+    History {
+        expected: OpHeadId,
+        gap: Option<(OpHeadId, OpHeadId)>,
+    },
     /// A confirmation, at the head markers read from the op-heads directory
     /// at the key. One marker is that head. With several, the head the job
     /// resolves must be one of them: then jj only removed stale ancestor
@@ -1270,7 +1275,14 @@ impl App {
                 then: Mode::List,
             };
         };
-        self.execute_undo_redo(is_redo, Authorize::History { expected })
+        let gap = if is_redo {
+            None
+        } else {
+            self.action_history
+                .undo_gap()
+                .map(|(a, b)| (a.clone(), b.clone()))
+        };
+        self.execute_undo_redo(is_redo, Authorize::History { expected, gap })
     }
 
     /// Refresh all data from the repo (called when op head changes).
@@ -1988,6 +2000,17 @@ impl App {
         }
     }
 
+    /// What closing `source` with Abandon would take, from the listed workspaces.
+    fn abandonable_revisions(&self, source: &str) -> Vec<jujutsu::RevisionInfo> {
+        commands::close::abandonable_revisions(
+            source,
+            self.workspace_list
+                .workspaces()
+                .iter()
+                .map(|ws| (ws.name.as_str(), ws.revisions.as_slice())),
+        )
+    }
+
     /// Build the list of target workspaces for the sync/close dialog.
     fn build_target_list(&self, source_name: &str) -> Vec<TargetWorkspace> {
         self.workspace_list
@@ -2106,6 +2129,7 @@ impl App {
             Some((path, revisions, bookmarks)) => {
                 dialog.workspace_path = path;
                 dialog.revisions = revisions;
+                dialog.abandon_revisions = self.abandonable_revisions(&src_name);
                 if intent == DialogIntent::Close {
                     dialog.bookmarks = bookmarks;
                 }
@@ -2168,7 +2192,7 @@ impl App {
         // `MissingRoot { root: "" }`, which names no real path and would
         // replace the only explanation the user has.
         let assessment = ws.root_state().and_then(|state| self.ctx.assess(state));
-        if let Err(refusal) = create_roots_refusal(&self.ctx, &root, assessment) {
+        if let Err(refusal) = create_roots_refusal(&self.ctx, &name, &root, assessment) {
             if refusal.undetermined {
                 self.block(Self::UNDETERMINED_BLOCK);
             }
@@ -2609,6 +2633,7 @@ impl App {
             Intent::RemoveFiles(RemovePrompt {
                 dir,
                 closes_current,
+                ..
             }) => {
                 if closes_current {
                     self.action = Some(post_close_action(&self.close_cd));
@@ -3099,6 +3124,7 @@ impl App {
                         ws.name.clone(),
                         ws.path.clone(),
                         ws.revisions.clone(),
+                        self.abandonable_revisions(&ws.name),
                         DialogIntent::Transfer,
                         targets,
                         default_target_idx,
@@ -3231,6 +3257,7 @@ impl App {
                         ws.name.clone(),
                         ws.path.clone(),
                         ws.revisions.clone(),
+                        self.abandonable_revisions(&ws.name),
                         DialogIntent::Close,
                         targets,
                         default_target_idx,
@@ -4189,11 +4216,11 @@ impl App {
 
         let lines = vec![
             Line::from(Span::styled(
-                "Non-snapshot jj operations occurred since",
+                format!("{verb} may revert other changes,"),
                 Style::default(),
             )),
             Line::from(Span::styled(
-                format!("the last ji action. {verb} will also revert those."),
+                "including saved file edits.",
                 Style::default(),
             )),
             Line::from(""),
@@ -4266,7 +4293,7 @@ impl App {
     fn draw_remove_files_dialog(prompt: &RemovePrompt, frame: &mut Frame, area: Rect) {
         let path = prompt.dir.operational_path();
         let width = 50.min(area.width.saturating_sub(4));
-        let height = 5;
+        let height = 6;
         let x = (area.width.saturating_sub(width)) / 2;
         let y = (area.height.saturating_sub(height)) / 2;
         let dialog_area = Rect::new(x, y, width, height);
@@ -4279,17 +4306,24 @@ impl App {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
-        let path_str = path.display().to_string();
-        let path_line = Line::from(Span::styled(&path_str, Style::default().dim()));
+        let columns = inner.width.saturating_sub(2);
+        let name = crate::text_utils::truncate_start(
+            &approvals::render_line(&prompt.name),
+            columns.into(),
+        );
+        let path = crate::text_utils::truncate_start(&approvals::render_path(path), columns.into());
         frame.render_widget(
-            Paragraph::new(path_line),
-            Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 1),
+            Paragraph::new(vec![
+                Line::from(Span::styled(name, Style::default().bold())),
+                Line::from(Span::styled(path, Style::default().dim())),
+            ]),
+            Rect::new(inner.x + 1, inner.y, columns, 2),
         );
 
         let help = remove_files_footer().line();
         frame.render_widget(
             Paragraph::new(help),
-            Rect::new(inner.x, inner.y + 2, inner.width, 1),
+            Rect::new(inner.x, inner.y + 3, inner.width, 1),
         );
     }
 
@@ -4414,28 +4448,30 @@ pub fn create_or_switch(
     msg: Option<&str>,
 ) -> Result<()> {
     let ctx = commands::anchor()?;
-    let workspaces = jujutsu::list_workspaces(&ctx)?;
+    if let Some(ws) = existing_workspace(&ctx, target)? {
+        return switch_existing(&ctx, &ws);
+    }
+    let destination = commands::create::Destination::from_override(path);
+    create_with(&ctx, target, revision, destination, msg, true)
+}
 
-    let existing = workspaces.iter().find(|ws| {
+fn existing_workspace(
+    ctx: &workspace_link::RepoContext,
+    target: &str,
+) -> Result<Option<jujutsu::Workspace>> {
+    Ok(jujutsu::list_workspaces(ctx)?.into_iter().find(|ws| {
         ws.name == target
             || ws.bookmarks_at_head.iter().any(|(b, _)| b == target)
             || ws.bookmarks_behind.iter().any(|(b, _)| b == target)
-    });
+    }))
+}
 
-    // This route does not go through `commands::switch`, so it selects and
-    // revalidates the destination itself.
-    if let Some(ws) = existing {
-        match ctx.select_switch_target(&ws.name, ws.root_state()?)? {
-            Ok(selected) => apply_switch_target(&ctx, &selected),
-            Err(refusal) => anyhow::bail!("{refusal}"),
-        }
-    } else {
-        // `create_with`, not `create`: this route already holds an anchored
-        // context and decided from a workspace list built with it. Calling
-        // `create` would anchor a *second* time for one operation, so a repoint
-        // landing between the list and the creation would decide the two halves
-        // against different repositories.
-        create_with(&ctx, target, revision, path, msg)
+// This route does not go through `commands::switch`, so it selects and
+// revalidates the destination itself.
+fn switch_existing(ctx: &workspace_link::RepoContext, ws: &jujutsu::Workspace) -> Result<()> {
+    match ctx.select_switch_target(&ws.name, ws.root_state()?)? {
+        Ok(selected) => apply_switch_target(ctx, &selected),
+        Err(refusal) => anyhow::bail!("{refusal}"),
     }
 }
 
@@ -4443,13 +4479,13 @@ pub fn create_or_switch(
 pub fn create(
     bookmark: &str,
     revision: Option<&str>,
-    path: Option<&str>,
+    destination: commands::create::Destination<'_>,
     msg: Option<&str>,
 ) -> Result<()> {
     // Anchored once, here, and threaded through the whole command, including
     // the follow-up `cd`. Nothing below re-derives the repository root.
     let ctx = commands::anchor()?;
-    create_with(&ctx, bookmark, revision, path, msg)
+    create_with(&ctx, bookmark, revision, destination, msg, false)
 }
 
 /// [`create`] against an already-anchored context.
@@ -4463,9 +4499,12 @@ fn create_with(
     ctx: &workspace_link::RepoContext,
     bookmark: &str,
     revision: Option<&str>,
-    path: Option<&str>,
+    destination: commands::create::Destination<'_>,
     msg: Option<&str>,
+    switch_if_present: bool,
 ) -> Result<()> {
+    use commands::create::Destination;
+
     let repo_root = ctx.root().to_path_buf();
     let config = config::load_config(ctx)?;
     let repo_name = config::resolve_repo_name(&config, &repo_root);
@@ -4483,13 +4522,19 @@ fn create_with(
         }
     }
 
-    // The approval gate runs before anything is read from or written to the
-    // repository: a decline must leave it completely untouched, which is why
-    // this precedes even the entry snapshot. It is also why the unwind and the
-    // gate never interact.
+    // Ask before the entry snapshot or any creation step. The diagnostic
+    // log may already be open, but a decline leaves nothing to unwind.
     let gate = approvals::gate_interactive(&config, ctx, approvals::can_prompt())?;
     if let Some(warning) = &gate.warning {
         eprintln!("(ji)::warning: {warning}");
+    }
+
+    // Another creator can finish during the prompt or the wait. Check for
+    // its workspace before even checking whether the path is occupied.
+    let lock = commands::repo_lock::RepoLock::acquire(ctx, false)?;
+    if switch_if_present && let Some(ws) = existing_workspace(ctx, bookmark)? {
+        drop(lock);
+        return switch_existing(ctx, &ws);
     }
 
     let rev = revision.unwrap_or("@");
@@ -4500,38 +4545,62 @@ fn create_with(
     let invocation_dir =
         std::env::current_dir().context("failed to get current directory for source workspace")?;
     let resolved = commands::create::resolve_workspace_root(ctx, &invocation_dir)?;
+    // Set for `--nested`: the workspace the new one has to stay inside.
+    let mut contained_in = None;
     let outcome = (|| {
-        let ws_path_abs =
-            commands::create::resolve_workspace_path(ctx, &config, &repo_name, bookmark, path)?;
+        let resolve = |path: Option<&str>| {
+            commands::create::resolve_workspace_path(ctx, &config, &repo_name, bookmark, path)
+        };
+        let ws_path_abs = match destination {
+            Destination::Template => resolve(None)?,
+            Destination::Path(path) => resolve(Some(path))?,
+            Destination::Nested => {
+                let root = &resolved.root;
+                let workspace = ctx
+                    .assess_workspace("current", jujutsu::WorkspaceRoot::Resolved(root))?
+                    .map_err(|issue| {
+                        anyhow::anyhow!(
+                            "cannot create a workspace inside {}: {issue}",
+                            approvals::render_path(root)
+                        )
+                    })?;
+                let path = commands::create::resolve_nested_path(
+                    ctx, &config, &repo_name, bookmark, &workspace,
+                )?;
+                contained_in = Some(workspace);
+                path
+            }
+        };
         // Approvals may have been withdrawn while discovery was running.
         gate.revalidate()?;
-        commands::create::create(&commands::create::CreateParams {
-            ctx,
-            config: &config,
-            repo_name: &repo_name,
-            bookmark,
-            revision: rev,
-            entry_ws_root: &resolved.root,
-            source_ws_root: &resolved.root,
-            ws_path: &ws_path_abs,
-            msg: msg.unwrap_or(""),
-            hooks: &gate.plan,
-            quiet: false,
-            // The CLI's source is the directory it was invoked in, resolved
-            // just now; there is no earlier choice to hold it to.
-            source_expect: None,
-        })
+        commands::create::create_locked(
+            &commands::create::CreateParams {
+                ctx,
+                config: &config,
+                repo_name: &repo_name,
+                bookmark,
+                revision: rev,
+                entry_ws_root: &resolved.root,
+                source_ws_root: &resolved.root,
+                ws_path: &ws_path_abs,
+                msg: msg.unwrap_or(""),
+                hooks: &gate.plan,
+                quiet: false,
+                // The CLI's source is the directory it was invoked in, resolved
+                // just now; there is no earlier choice to hold it to.
+                source_expect: None,
+                contained_in: contained_in.as_ref(),
+            },
+            lock,
+        )
     })();
     let result = commands::attach_advisories(outcome, resolved.advisories)?;
 
     if !result.warnings.is_empty() {
         eprintln!("{}", commands::types::format_warnings(&result.warnings));
     }
-    // Reported before the `cd`, and exited on after it: these are failures on a
-    // workspace creation was about, so the run is not a success. But the
-    // workspace exists and the user asked to be moved into it, so withholding
-    // the directive would strand them somewhere else with no way back except to
-    // read the error. Same shape as close's `had_post_errors`.
+    // The workspace exists even when a post-creation step fails. Report the
+    // errors, write the `cd` directive or print the nested path, then exit non-zero.
     let had_errors = !result.errors.is_empty();
     for e in &result.errors {
         eprintln!("{}", e.display_block());
@@ -4542,11 +4611,42 @@ fn create_with(
     // accept a different workspace of this repository swapped in at the same
     // pathname between the add and this directive.
     ctx.ensure_workspace(&result.destination)?;
-    shell::apply_followup_cd(result.destination.root())?;
+    let root = result.destination.root();
+    match destination {
+        Destination::Nested => {
+            // A hook, or anyone else, may have moved a directory on the way there.
+            if let Some(workspace) = &contained_in {
+                commands::create::ensure_contained(workspace, root).with_context(|| {
+                    format!(
+                        "created workspace {}, but its directory was moved",
+                        approvals::render_line(&result.workspace_name)
+                    )
+                })?;
+            }
+            print_path(root).with_context(|| {
+                format!(
+                    "created the workspace at {}, but could not print its path",
+                    approvals::render_path(root)
+                )
+            })?;
+        }
+        Destination::Template | Destination::Path(_) => shell::apply_followup_cd(root)?,
+    }
     if had_errors {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Write `path` to stdout as its raw bytes and a newline, for a script to read.
+fn print_path(path: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(path.as_os_str().as_bytes())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
 }
 
 // ===========================================================================
@@ -4818,7 +4918,7 @@ fn poll_wants_refresh(block: Option<DialogBlock>, now: &OpHeads, last: Option<&O
 /// apart at the drain would need to observe whether the subprocess was
 /// dispatched at all, which nothing here can do.
 ///
-/// Exact equality, not the action-history route's unchanged-or-snapshots-only:
+/// Exact equality, not the action-history route's Git export exception:
 /// an operation picked out of a rendered log is a selection about a state the
 /// user was shown. `Err` refuses on the same reasoning: the check could not be
 /// performed, so the authorization does not hold.
@@ -5218,7 +5318,7 @@ fn close_effect(
                 delete_files: dialog.delete_files,
                 bookmark_action: dialog.bookmark_action,
                 bookmarks: dialog.bookmarks.clone(),
-                revisions: dialog.revisions.clone(),
+                revisions: dialog.abandon_revisions.clone(),
                 workspace_path_template: settings.workspace_path.clone(),
                 repo_name: settings.repo_name.clone(),
                 author: settings.author.clone(),
@@ -5265,7 +5365,7 @@ struct CreateRefusal {
     input: Option<commands::create::CreateInput>,
 }
 
-/// Whether the source workspace at `source_root` (assessed as
+/// Whether the source workspace `source_name` at `source_root` (assessed as
 /// `source_assessment`) and the anchored entry workspace are both this
 /// repository's.
 ///
@@ -5275,6 +5375,7 @@ struct CreateRefusal {
 /// user finds out before filling it in, and again in the confirmation's job.
 fn create_roots_refusal(
     ctx: &workspace_link::RepoContext,
+    source_name: &str,
     source_root: &Path,
     source_assessment: Result<workspace_link::WorkspaceAssessment>,
 ) -> Result<(), CreateRefusal> {
@@ -5285,9 +5386,14 @@ fn create_roots_refusal(
     // directory; creation snapshots that entry as well as the source.
     let entry_ws_root = ctx.root().to_path_buf();
     let entry_assessment = ctx.assess(jujutsu::WorkspaceRoot::Resolved(&entry_ws_root));
-    for (role, root, assessment) in [
-        ("source", source_root, source_assessment),
-        ("entry", entry_ws_root.as_path(), entry_assessment),
+    for (role, name, root, assessment) in [
+        ("source", source_name, source_root, source_assessment),
+        (
+            "entry",
+            jujutsu::ANCHOR_WORKSPACE,
+            entry_ws_root.as_path(),
+            entry_assessment,
+        ),
     ] {
         let at = if root.as_os_str().is_empty() {
             String::new()
@@ -5300,7 +5406,7 @@ fn create_roots_refusal(
                 return Err(CreateRefusal {
                     text: format!(
                         "cannot create from the {role} workspace{at}, because {issue}. {}",
-                        workspace_link::repair_advice(role, &issue)
+                        workspace_link::repair_advice(name, &issue)
                     ),
                     undetermined: false,
                     input: None,
@@ -5352,7 +5458,7 @@ fn check_create(
     let entry_ws_root = ctx.root().to_path_buf();
     let source_ws_root = source.root.operational_path().to_path_buf();
     let assessment = ctx.assess(jujutsu::WorkspaceRoot::Resolved(&source_ws_root));
-    create_roots_refusal(ctx, &source_ws_root, assessment)?;
+    create_roots_refusal(ctx, &source.name, &source_ws_root, assessment)?;
 
     let ws_path = ctx.root().join(&vals.path);
     // The dialog's Path is read-only, so its path is always the template's.
@@ -7510,9 +7616,10 @@ mod tests {
             // workspace-list queries (the rich list, the default workspace's
             // history, its timestamp) plus the timestamp pre-check, two config
             // proofs, two graph passes, the graph's mapping cross-check, then
-            // history. Creation's first proof is 10.
+            // history's two (the root and the absent `.ji`). Creation's first
+            // proof is 11.
             // No startup read remains after that boundary.
-            if n == 10 {
+            if n == 11 {
                 assert!(!root.join(".ji").exists());
                 std::fs::rename(&root, &old_root).unwrap();
                 std::fs::rename(&other, &root).unwrap();
@@ -7535,7 +7642,7 @@ mod tests {
             crate::workspace_link::is_identity_refusal(&err),
             "must be ensure_ji_dir's own refusal, not an earlier read: {err:#}"
         );
-        assert_eq!(ctx.proofs_taken(), 11, "creation's first proof refuses");
+        assert_eq!(ctx.proofs_taken(), 12, "creation's first proof refuses");
         assert_eq!(
             format!("{err}"),
             "the directory is no longer this repository's",
@@ -7550,6 +7657,26 @@ mod tests {
         assert!(ctx.root().join(".ji").is_dir());
         assert_eq!(startup.workspaces.len(), 1);
         assert!(startup.workspaces[0].is_current);
+    }
+
+    #[test]
+    fn startup_refuses_a_symlinked_ji_dir() {
+        let (env, ctx, _other) = startup_fixture();
+        let outside = env.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, ctx.root().join(".ji")).unwrap();
+
+        let result = prepare_startup(&ctx);
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "startup wrote through the link"
+        );
+        let error = format!("{:#}", result.err().expect("startup must refuse the link"));
+        assert!(
+            error.contains(".ji") && error.contains("replace it with a directory"),
+            "{error}"
+        );
     }
 
     fn renamed_parent_fixture() -> (TestEnv, workspace_link::RepoContext, PathBuf) {
@@ -7610,25 +7737,22 @@ mod tests {
         );
     }
 
-    fn close_renamed_current(delete: Option<KeyCode>) {
-        let (_env, ctx, recorded) = renamed_parent_fixture();
-        let workspaces = jujutsu::list_workspaces(&ctx).unwrap();
-        let info = commands::detect_sync_mode(&ctx, "ws", "default").unwrap();
-        let mut app = app_over_env(ctx.root(), workspaces, ctx.env().clone());
-        app.close_cd = CloseCdDirs {
-            origin: workspace_link::RetainedDir::capture(ctx.current_workspace_root()).unwrap(),
-            safety: ctx.retained_root(),
-        };
-        app.ctx = ctx;
-        let effect = PendingHandoff::Close {
+    /// Closing `name` at `path` with `detach`, as the close dialog queues it.
+    fn detach_effect(
+        ctx: &workspace_link::RepoContext,
+        name: &str,
+        path: &Path,
+        delete_files: bool,
+    ) -> PendingHandoff {
+        PendingHandoff::Close {
             params: commands::close::CloseParamsOwned {
-                source_name: "ws".into(),
-                source_path: recorded,
+                source_name: name.into(),
+                source_path: path.to_path_buf(),
                 target_name: "default".into(),
-                target_path: app.ctx.root().to_path_buf(),
+                target_path: ctx.root().to_path_buf(),
                 target_change_id: String::new(),
                 method: commands::types::CloseMethod::Detach,
-                delete_files: delete.is_some(),
+                delete_files,
                 bookmark_action: commands::types::BookmarkAction::NoAction,
                 bookmarks: vec![],
                 revisions: vec![],
@@ -7637,9 +7761,21 @@ mod tests {
                 author: None,
                 preserve_finder_xattrs: false,
             },
-            info,
-            label: "close ws".into(),
+            info: commands::detect_sync_mode(ctx, name, "default").unwrap(),
+            label: format!("close {name}"),
+        }
+    }
+
+    fn close_renamed_current(delete: Option<KeyCode>) {
+        let (_env, ctx, recorded) = renamed_parent_fixture();
+        let workspaces = jujutsu::list_workspaces(&ctx).unwrap();
+        let mut app = app_over_env(ctx.root(), workspaces, ctx.env().clone());
+        app.close_cd = CloseCdDirs {
+            origin: workspace_link::RetainedDir::capture(ctx.current_workspace_root()).unwrap(),
+            safety: ctx.retained_root(),
         };
+        app.ctx = ctx;
+        let effect = detach_effect(&app.ctx, "ws", &recorded, delete.is_some());
         let next = run_effect(&mut app, effect);
         let tui = match delete {
             Some(code) => {
@@ -7687,6 +7823,264 @@ mod tests {
     #[test]
     fn closing_the_current_workspace_is_recognised_by_identity_when_deletion_is_cancelled() {
         close_renamed_current(Some(KeyCode::Esc));
+    }
+
+    /// A session over a repository with workspace `obs`, and `obs`'s directory.
+    fn close_obs_fixture() -> (TestEnv, App, PathBuf) {
+        let (env, root, linked) = jj_repo_with_workspaces(&["obs"]);
+        let jj_env = jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf());
+        let mut app = app_over_env(&root, vec![], jj_env);
+        app.refresh();
+        (env, app, linked[0].clone())
+    }
+
+    /// A workspace named `kid` inside `outer`.
+    fn nest_kid(env: &TestEnv, app: &App, outer: &Path) -> PathBuf {
+        let kid = outer.join("kid");
+        env.jj(
+            app.ctx.root(),
+            &[
+                "workspace",
+                "add",
+                "--revision",
+                "@-",
+                kid.to_str().unwrap(),
+            ],
+        );
+        kid
+    }
+
+    #[track_caller]
+    fn assert_error_names(app: &App, kid: &Path) {
+        let text = app.status.plain_text();
+        assert_eq!(
+            app.status.marker_level(),
+            Some(StatusLevel::Error),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("kid at {}", kid.display())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_tui_close_refuses_before_forgetting_when_a_workspace_is_nested() {
+        let (env, mut app, obs) = close_obs_fixture();
+        let kid = nest_kid(&env, &app, &obs);
+
+        let effect = detach_effect(&app.ctx, "obs", &obs, true);
+        let next = run_effect(&mut app, effect);
+
+        assert!(
+            !matches!(next, Some(Mode::ConfirmRemoveFiles(_))),
+            "a refused close asks about no files"
+        );
+        assert_error_names(&app, &kid);
+        let names: Vec<_> = jujutsu::list_workspace_entries(&app.ctx)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["default", "kid", "obs"]);
+        assert!(obs.is_dir() && kid.is_dir());
+    }
+
+    /// The original checkout can be closed once a linked workspace has the name
+    /// `default`, and the dialog deletes files by default.
+    #[test]
+    fn the_tui_close_never_deletes_the_repository() {
+        let (env, root, _) = jj_repo_with_workspaces(&[]);
+        env.jj(&root, &["workspace", "rename", "main"]);
+        let linked = env.path().join("linked");
+        let add = [
+            "workspace",
+            "add",
+            "--name",
+            "default",
+            linked.to_str().unwrap(),
+        ];
+        env.jj(&root, &add);
+        let jj_env = jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf());
+        let mut app = app_over_env(&linked, vec![], jj_env);
+        app.refresh();
+
+        let effect = detach_effect(&app.ctx, "main", &root, true);
+        let next = run_effect(&mut app, effect);
+
+        assert!(!matches!(next, Some(Mode::ConfirmRemoveFiles(_))));
+        let text = app.status.plain_text();
+        assert_eq!(
+            app.status.marker_level(),
+            Some(StatusLevel::Error),
+            "{text}"
+        );
+        assert!(text.contains("it contains this repository"), "{text}");
+        let entries = jujutsu::list_workspace_entries(&app.ctx).unwrap();
+        assert!(entries.iter().any(|entry| entry.name == "main"));
+    }
+
+    fn short_close_dialog() -> (TestEnv, App, CloseDialog) {
+        let (env, mut app, obs) = close_obs_fixture();
+        env.jj(&obs, &["new", "default@", "--message", "first"]);
+        std::fs::write(obs.join("f"), "work").unwrap();
+        env.jj(&obs, &["new", "--message", "second"]);
+        app.refresh();
+        let revisions = app.abandonable_revisions("obs");
+        assert_eq!(revisions.len(), 2);
+        let mut dialog = CloseDialog::new(
+            "obs".into(),
+            obs,
+            revisions.clone(),
+            revisions,
+            DialogIntent::Close,
+            app.build_target_list("obs"),
+            0,
+            app.ctx.clone(),
+            vec!["mark".into(), "other".into()],
+            String::new(),
+            "repo".into(),
+        );
+        dialog.jump_to(Operation::Abandon);
+        assert_eq!(dialog.all_operations().len(), 6);
+        (env, app, dialog)
+    }
+
+    fn short_close_pane(app: &mut App, mode: &Mode) -> String {
+        drawn_rows_in(app, mode, 80, 24)
+            .iter()
+            .map(|r| r.chars().take(40).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_short_close_pane_counts_hidden_bookmarks() {
+        let (_env, mut app, mut dialog) = short_close_dialog();
+        dialog.bookmarks = (1..=9).map(|i| format!("mark-{i}")).collect();
+        dialog.cycle_bookmark_action();
+        dialog.cycle_bookmark_action();
+        let pane = short_close_pane(&mut app, &Mode::Close(dialog));
+        assert!(pane.contains("bookmarks [delete]"), "{pane}");
+        let names = pane.matches("mark-").count();
+        assert!(names > 0 && names < 9, "{pane}");
+        let after_toggle = pane.split_once("bookmarks [delete]").unwrap().1;
+        assert!(
+            after_toggle.contains(&format!("... and {} more", 9 - names)),
+            "{pane}"
+        );
+        assert!(
+            pane.contains("delete files [on]") && pane.contains("cancel"),
+            "{pane}"
+        );
+    }
+
+    #[test]
+    fn a_short_close_pane_keeps_every_operation_toggle_and_footer() {
+        let (_env, mut app, mut dialog) = short_close_dialog();
+        let other = dialog.bookmarks.pop().unwrap();
+        let mode = Mode::Close(dialog);
+        let pane = short_close_pane(&mut app, &mode);
+        assert!(pane.contains("first") && pane.contains("second"), "{pane}");
+        let Mode::Close(mut dialog) = mode else {
+            unreachable!()
+        };
+        dialog.bookmarks.push(other);
+        dialog
+            .abandon_revisions
+            .resize(30, dialog.abandon_revisions[1].clone());
+        dialog.revisions.clone_from(&dialog.abandon_revisions);
+        let mode = Mode::Close(dialog);
+        let pane = short_close_pane(&mut app, &mode);
+        for label in [
+            "target: default",
+            "adaptive",
+            "fast forward",
+            "merge",
+            "squash",
+            "detach",
+            ">    abandon",
+            "bookmarks [no action]",
+            "delete files [on]",
+            "y/Enter",
+            "accept",
+            "copy",
+            "cancel",
+            "second",
+            "... and 24 more",
+        ] {
+            assert!(pane.contains(label), "{label:?} missing:\n{pane}");
+        }
+        assert!(
+            !pane.contains("$ jj") && !pane.contains("INITIAL"),
+            "{pane}"
+        );
+        let medium = drawn_rows_in(&mut app, &mode, 80, 30).join("\n");
+        assert!(
+            medium.contains("$ jj abandon") && !medium.contains("INITIAL"),
+            "{medium}"
+        );
+        let tall = drawn_rows_in(&mut app, &mode, 80, 48).join("\n");
+        assert!(
+            tall.contains("$ jj abandon") && tall.contains("INITIAL"),
+            "{tall}"
+        );
+    }
+
+    #[test]
+    fn remove_prompts_identify_long_sibling_paths_and_workspace_names() {
+        let (env, mut app, _) = close_obs_fixture();
+        let parent = env
+            .path()
+            .join("long-parent-directory-for-two-nested-workspaces/.ji/workspaces");
+        std::fs::create_dir_all(&parent).unwrap();
+        for (name, leaf) in [("first", "repo.left"), ("second", "repo.right")] {
+            let path = parent.join(leaf);
+            env.jj(
+                app.ctx.root(),
+                &["workspace", "add", "--name", name, path.to_str().unwrap()],
+            );
+            let path = std::fs::canonicalize(path).unwrap();
+            let effect = detach_effect(&app.ctx, name, &path, true);
+            let Some(prompt @ Mode::ConfirmRemoveFiles(_)) = run_effect(&mut app, effect) else {
+                panic!("expected a deletion prompt: {}", app.status.plain_text());
+            };
+            let rows = drawn_rows_in(&mut app, &prompt, 80, 24);
+            assert!(rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains('…') && r.contains(&format!("/.ji/workspaces/{leaf}"))),
+                "{rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_workspace_nested_during_the_delete_prompt_keeps_the_files() {
+        let (env, mut app, obs) = close_obs_fixture();
+        let effect = detach_effect(&app.ctx, "obs", &obs, true);
+        let Some(prompt @ Mode::ConfirmRemoveFiles(_)) = run_effect(&mut app, effect) else {
+            panic!("a close that leaves files asks about them");
+        };
+        std::fs::write(obs.join("notes.txt"), "notes\n").unwrap();
+        let kid = nest_kid(&env, &app, &obs);
+
+        let mut tui = await_job(press(Tui::starting_in(app, prompt), KeyCode::Char('y')));
+
+        assert_error_names(tui.app(), &kid);
+        let rows = screen_rows(&mut tui, 80, 24);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("workspace was closed, but its directory was not removed")),
+            "{rows:#?}"
+        );
+        assert!(
+            tui.app()
+                .status
+                .plain_text()
+                .ends_with(&obs.display().to_string())
+        );
+        assert!(obs.join("notes.txt").is_file() && kid.is_dir());
     }
 
     /// A stale workspace (`default` or `obs`) and the update effect a user's
@@ -7751,6 +8145,7 @@ mod tests {
             Mode::Close(CloseDialog::new(
                 "obs".into(),
                 source,
+                vec![],
                 vec![],
                 if transfer {
                     DialogIntent::Transfer
@@ -7866,6 +8261,7 @@ mod tests {
             "obs".into(),
             source,
             vec![],
+            vec![],
             DialogIntent::Close,
             targets,
             0,
@@ -7904,6 +8300,68 @@ mod tests {
             rows.iter().any(|row| row.contains("repo state changed")),
             "{rows:#?}"
         );
+    }
+
+    /// Another workspace starts using some of the source's revisions while
+    /// the dialog is open. The refreshed Abandon preview excludes those
+    /// revisions and passes exactly what it shows to the close command.
+    #[test]
+    fn a_stale_refresh_recomputes_the_abandon_list() {
+        let (env, root, linked) = jj_repo_with_workspaces(&["obs", "other"]);
+        env.jj(&linked[0], &["new", "--message", "second"]);
+        let mut app = app_over_env(
+            &root,
+            vec![ws_at("obs", &linked[0])],
+            jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+        );
+        app.refresh();
+        let revisions = |app: &App| {
+            let listed = app.workspace_list.workspaces();
+            listed
+                .iter()
+                .find(|ws| ws.name == "obs")
+                .unwrap()
+                .revisions
+                .clone()
+        };
+        let mut dialog = CloseDialog::new(
+            "obs".into(),
+            linked[0].clone(),
+            revisions(&app),
+            app.abandonable_revisions("obs"),
+            DialogIntent::Close,
+            app.build_target_list("obs"),
+            0,
+            app.ctx.clone(),
+            vec![],
+            String::new(),
+            "repo".into(),
+        );
+        let descriptions = |revisions: &[jujutsu::RevisionInfo]| -> Vec<String> {
+            revisions.iter().map(|r| r.description.clone()).collect()
+        };
+        assert_eq!(
+            descriptions(&dialog.abandon_revisions),
+            ["second", "start"],
+            "setup"
+        );
+
+        env.jj(&linked[1], &["new", "obs@-"]);
+        app.stale_refresh_close_dialog(&mut dialog, Operation::Abandon);
+
+        assert_eq!(dialog.selected_op(), Some(Operation::Abandon));
+        assert_eq!(descriptions(&dialog.revisions), ["second", "start"]);
+        assert_eq!(descriptions(&dialog.abandon_revisions), ["second"]);
+        let Ok(PendingHandoff::Close { params, .. }) = close_effect(
+            &app.ctx,
+            &dialog,
+            Operation::Abandon,
+            &app.run_settings(),
+            String::new(),
+        ) else {
+            panic!("the dialog runs a close");
+        };
+        assert_eq!(descriptions(&params.revisions), ["second"]);
     }
 
     /// The poll's stale observation never preempts what is on screen: the
@@ -8606,6 +9064,7 @@ mod tests {
         let dir = env.path().join("scratch");
         std::fs::create_dir(&dir).unwrap();
         let prompt = RemovePrompt {
+            name: "scratch".into(),
             dir: workspace_link::RetainedDir::capture(&dir).unwrap(),
             closes_current,
         };
@@ -8983,7 +9442,7 @@ mod tests {
         let exit = run_scripted(tui, &mut terminal, steps, &log).expect("the loop exits");
         assert!(matches!(exit.action, Some(Action::CloseCd { .. })));
         assert!(
-            exit.errors.iter().any(|e| e.contains("refused to remove")),
+            exit.errors.iter().any(|e| e.contains("was not removed")),
             "{:?}",
             exit.errors
         );
@@ -9066,6 +9525,38 @@ mod tests {
             "{stderr}"
         );
         assert!(!output.status.success(), "the child test panicked");
+    }
+
+    #[test]
+    fn a_workspace_repaired_while_forget_waits_is_spared() {
+        let (env, root, linked) = jj_repo_with_workspaces(&["obs"]);
+        let obs = &linked[0];
+        let mut app = app_over_env(
+            &root,
+            vec![ws_at("obs", obs)],
+            jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+        );
+        let saved = dangle(obs);
+        app.reassess_workspaces();
+        let pending = PendingForget {
+            name: "obs".into(),
+            path: obs.clone(),
+            reason: "dangling".into(),
+        };
+        let lock = commands::repo_lock::RepoLock::acquire(&app.ctx, true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.ctx.repo_wait.set(tx).unwrap();
+        let tui = press(
+            Tui::starting_in(app, Mode::ConfirmForget(pending)),
+            KeyCode::Char('y'),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        repair(obs, &saved);
+        drop(lock);
+        let tui = await_job(tui);
+        assert!(registered_workspaces(&env, &root).contains(&"obs".to_string()));
+        let text = tui.app().status.plain_text();
+        assert!(text.contains("no longer broken"), "{text}");
     }
 
     /// Forget's registry revalidation runs in its job: the key returns at
@@ -9428,7 +9919,7 @@ mod tests {
         deliver_stale_diff(&mut fixture);
         // Select DiskOnly: this save has no jj builder to rescue an unguarded
         // filesystem read/write. The status prefix pins the save's entry proof:
-        // ensure_ji_dir adds its own identity context if that proof is removed.
+        // StateDir adds its own identity context if that proof is removed.
         fixture.press(KeyCode::Down);
         fixture.repoint();
         fixture.press(KeyCode::Enter);
@@ -9475,7 +9966,7 @@ mod tests {
         assert_eq!(
             fixture.app().ctx.proofs_taken(),
             1,
-            "the pre-read must refuse"
+            "the repository lock must refuse before the pre-read"
         );
         assert!(fixture.app().stale);
         fixture.assert_untouched();
@@ -9486,13 +9977,14 @@ mod tests {
         let mut pre_proofs = 0;
         let mut fixture = DeferredStaleFixture::prepared(true, |app, target, other| {
             app.ctx.set_phase_hook(|_| {});
+            let _lock = commands::repo_lock::RepoLock::acquire(&app.ctx, true).unwrap();
             jujutsu::require_single_op_head(&app.ctx).unwrap();
             pre_proofs = app.ctx.proofs_taken();
-            // Measured: repo_dir, then the single marker and iterator
+            // Measured: the lock, repo_dir, then the single marker and iterator
             // end in read_op_heads. The very next proof belongs to the live
             // update builder. If it disappears, the hook runs only *after* A
             // was updated.
-            assert_eq!(pre_proofs, 3);
+            assert_eq!(pre_proofs, 4);
             let pointer = target.join(".jj/repo");
             let foreign_store = other.join(".jj/repo");
             let at = pre_proofs;
@@ -10215,42 +10707,26 @@ mod tests {
 
     #[test]
     fn a_scan_that_cannot_be_read_confirms_rather_than_authorizing() {
-        // `only_snapshots_since` returns `Err` for a record it cannot read
-        // rather than skipping it and reporting `Ok(true)`, the result that
-        // restores *without asking*. The surface must answer a refusal by
-        // asking.
-        //
-        // The refusal is induced by taking the operation store away rather than
-        // by feeding jj a malformed record: every field of `OP_SCAN_TEMPLATE`
-        // is `json()`-encoded and neither is user data, so no input to a real
-        // jj produces one. The parser's refusal on the malformed *intervening*
-        // record is pinned in
-        // `jujutsu::tests::a_malformed_intervening_operation_record_is_an_error_not_a_silent_skip`;
-        // what this pins is that a refusal of any kind reaches the user as a
-        // question rather than as an authorization.
+        // Fail just the scan: the preceding workspace list and snapshots
+        // must still succeed, or the scan would never be reached.
         let (env, repo_root, linked) = jj_repo_with_workspaces(&["obs"]);
+        let recorder = env.jj_recorder();
         let mut app = app_over_env(
             &repo_root,
             vec![ws_at("obs", &linked[0])],
-            jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+            jujutsu::JjEnv::exact(recorder.env_map().clone(), env.tmp_dir().to_path_buf()),
         );
-        // `record` sets `last_op_head` to the post id, which is a head this
-        // repository has never been at, so the equality gate misses and the
-        // scan is what decides.
         app.action_history
             .record("one".to_string(), op_head_id('a'), op_head_id('b'));
-
-        // The head markers stay readable, so `require_single_op_head` succeeds
-        // from the filesystem alone and the scan is reached.
-        let op_store = repo_root.join(".jj/repo/op_store");
-        std::fs::rename(&op_store, op_store.with_extension("moved")).unwrap();
-        assert!(
-            jujutsu::require_single_op_head(&app.ctx).is_ok(),
-            "the fixture must break the scan, not the head read"
-        );
+        recorder.respond_once(&["op", "log"], 0, 0, "invalid JSON\n", "");
 
         let tui = await_job(press(Tui::new(app), KeyCode::Char('Z')));
 
+        assert_eq!(recorder.calls_with(&["op", "log"]).len(), 1);
+        assert_eq!(
+            recorder.calls_with(&["op", "restore"]),
+            Vec::<Vec<String>>::new()
+        );
         assert!(
             matches!(tui.mode(), Mode::UndoRedoConfirm { is_redo: false }),
             "an unreadable scan is a question for the user, not an authorization"
@@ -10528,7 +11004,7 @@ mod tests {
         );
         assert!(
             !op_log_restore_still_authorized(Ok(b), &a),
-            "a moved head does not — exactly, with no snapshots-only allowance"
+            "a moved head does not — exactly, with no Git export exception"
         );
         assert!(
             !op_log_restore_still_authorized(Err(anyhow::anyhow!("unreadable")), &a),
@@ -10975,6 +11451,10 @@ mod tests {
         assert!(
             shown.contains("names a path that does not exist"),
             "the cause must be named: {shown}"
+        );
+        assert!(
+            shown.contains("`jj workspace forget obs`"),
+            "the repair must name the workspace: {shown}"
         );
 
         // A row jj could not resolve keeps jj's own diagnostic. Assessing its

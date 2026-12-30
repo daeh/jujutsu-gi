@@ -35,25 +35,28 @@ workspace the operation directly mutated — a bookmark it could not place, a cl
 finish, a staleness it could not repair. Those steps run after the graph has already changed, so the
 operation itself stands; the non-zero status is how a script learns the result is incomplete.
 
-| Situation                                                                    | Exit status                                                               |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| Operation failed                                                             | non-zero                                                                  |
-| `ji switch` could not change directory                                       | non-zero                                                                  |
-| Post-operation error on the source or target (close/transfer/sync)           | non-zero, reported on stderr                                              |
-| `--delete-files` failed to remove the directory                              | non-zero, after the `cd` rescue runs                                      |
-| `ji new` failed and was unwound                                              | non-zero; the error names each unwind step and whatever it could not undo |
-| Hook commands are unapproved, and no terminal to ask on                      | non-zero, before anything is touched                                      |
-| Hook approval declined                                                       | non-zero, before anything is touched                                      |
-| The approvals store cannot be trusted (malformed, or wrongly permissioned)   | non-zero, before anything is touched                                      |
-| An approval could not be saved after being granted                           | **zero**, reported as a warning; the next run asks again                  |
-| Third-party workspace could not be un-staled                                 | **zero**, reported as a warning                                           |
-| `ji new` could not snapshot the entry or source workspace                    | **zero**, reported as a warning                                           |
-| `ji new` could not repair the source workspace's staleness                   | **zero**, reported as a warning                                           |
-| A `[post-start]` hook failed to start                                        | **zero**, reported as a warning                                           |
-| Finder-metadata fidelity notes                                               | **zero**, reported as warnings                                            |
-| `ji sync` found the workspaces already in sync                               | zero, prints `(ji)::sync already in sync`                                 |
-| Finder metadata could not be handled on the source or target                 | non-zero, reported on stderr, including when already in sync              |
-| `ji new` could not handle Finder metadata on its source or the new workspace | non-zero, after the `cd` directive is still written                       |
+| Situation                                                                  | Exit status                                                               |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Operation failed                                                           | non-zero                                                                  |
+| `ji switch` could not change directory                                     | non-zero                                                                  |
+| Post-operation error on the source or target (close/transfer/sync)         | non-zero, reported on stderr                                              |
+| `--delete-files` refused before closing                                    | non-zero, workspace still registered                                      |
+| `--delete-files` refused at deletion                                       | non-zero, workspace closed and files kept                                 |
+| `--delete-files` failed to remove the directory                            | non-zero, after the `cd` rescue runs                                      |
+| `ji new` failed and was unwound                                            | non-zero; the error names each unwind step and whatever it could not undo |
+| Hook commands are unapproved, and no terminal to ask on                    | non-zero, before creation                                                 |
+| Hook approval declined                                                     | non-zero, before creation                                                 |
+| The approvals store cannot be trusted (malformed, or wrongly permissioned) | non-zero, before creation                                                 |
+| An approval could not be saved after being granted                         | **zero**, reported as a warning; the next run asks again                  |
+| Third-party workspace could not be un-staled                               | **zero**, reported as a warning                                           |
+| The current workspace is stale at the start of `ji new`                    | non-zero, before adding the workspace                                     |
+| Other initial snapshot failure during `ji new`                             | **zero** if creation succeeds, with a warning                             |
+| `ji new` could not repair the source workspace's staleness                 | **zero**, reported as a warning                                           |
+| A `[post-start]` hook failed to start                                      | **zero**, reported as a warning                                           |
+| Finder-metadata fidelity notes                                             | **zero**, reported as warnings                                            |
+| `ji sync` found the workspaces already in sync                             | zero, prints `(ji)::sync already in sync`                                 |
+| Finder metadata could not be handled on the source or target               | non-zero, reported on stderr, including when already in sync              |
+| `ji new` could not handle Finder metadata on its source or destination     | non-zero, after the `cd` directive or the `--nested` path                 |
 
 The one deliberate exception is the third-party row. Those workspaces are incidental to the
 operation — they became stale because a revision they descend from was rewritten — so ji repairs
@@ -118,10 +121,10 @@ moves the parent shell into the target workspace directory.
 
 ```console
 ji new <BOOKMARK> [--revision <REVISION>] [--path <PATH>] [--message <MESSAGE>]
-                  [--create-if-necessary]
+                  [--nested] [--create-if-necessary]
 ```
 
-Create a new workspace and switch to it.
+Create a workspace and switch to it unless you pass `--nested`.
 
 ### Arguments
 
@@ -137,9 +140,8 @@ Create a new workspace and switch to it.
 | `-r`, `--revision <REVISION>` | revset | `@`     | A [jj revset](https://docs.jj-vcs.dev/latest/revsets/) resolving to exactly one revision; selects the **parent** of the new working-copy commit |
 | `-p`, `--path <PATH>`         | string | —       | Override the `workspace-path` template. A relative path resolves against the **repository root**                                                |
 | `-m`, `--message <MESSAGE>`   | string | —       | Description for the new workspace's working-copy commit                                                                                         |
+| `--nested`                    | flag   | off     | Create inside the current workspace and print the path                                                                                          |
 | `--create-if-necessary`       | flag   | off     | If a workspace already matches `<BOOKMARK>`, switch to it instead of erroring                                                                   |
-
-Two of those need care.
 
 **`--path` is repository-root-relative**, matching the `workspace-path` template it overrides;
 the TUI's Create dialog always uses the template. An absolute path is used as given.
@@ -147,13 +149,28 @@ the TUI's Create dialog always uses the template. An absolute path is used as gi
 **`--create-if-necessary` matching is not `ji switch` matching.** It takes the first workspace whose
 name matches exactly, or that carries the named bookmark at or behind its head. It does not accept
 change-ID prefixes and does not report ambiguity. When it does switch, `--revision`, `--path`, and
-`--message` are silently ignored — the workspace already exists. No hook runs on that path, and so
-no hook approval is needed.
+`--message` are silently ignored — the workspace already exists. An immediate match skips hook
+approval. If another process creates the workspace during approval or while ji waits, ji checks
+again and switches to it. Neither switch runs hooks.
+
+### Nested workspaces
+
+`ji new <BOOKMARK> --nested` creates a workspace under `.ji/workspaces/` at the root of the
+workspace containing your working directory. The
+[path template](configuration.md#workspace-path--string) supplies the directory name. You cannot
+combine `--nested` with `--path` or `--create-if-necessary`.
+
+On success, stdout contains only the absolute path followed by a newline. ji leaves your shell in
+place, even with shell integration. On creation failure stdout is empty. A post-creation error can
+still give you a path and a non-zero exit status. Check stderr for diagnostics and
+[what remains](troubleshooting.md#a-ji-new-failed-part-way-through). See
+[Nested workspaces](concepts.md#nested-workspaces) for an example.
 
 ### Which revision the new workspace starts on
 
-`--revision` selects the **parent** of the new working-copy commit; `jj workspace add` always
-creates a fresh child, so the revision you name is never reused as the working copy itself.
+ji evaluates `--revision` in the workspace containing your working directory, with or without
+`--nested`. The default `@` means that workspace's working-copy commit. The revision selects the
+**parent** of the working-copy commit that `jj workspace add` creates.
 
 | Revision you asked for                  | Parent used   | Source workspace                                           |
 | --------------------------------------- | ------------- | ---------------------------------------------------------- |
@@ -169,53 +186,75 @@ without stepping its owner. See [concepts.md](concepts.md#creating-a-workspace).
 
 Creation is **not transactional**, but a failure is unwound as far as it can be. In order:
 
-01. Hook approval — if the repository configures hooks that have not been approved, ask; a decline,
-    or a non-interactive run with anything unapproved, stops here with the repository untouched
-    ([configuration.md](configuration.md#hook-approvals))
-02. Preflight — refuse a taken workspace name, an occupied destination, or a destination whose last
-    component cannot serve as a workspace name (not valid UTF-8, or containing a control character),
-    before anything is snapshotted
-03. Snapshot the entry and source workspaces and capture their Finder metadata
-04. Classify the revision, and step the source forward if needed
-05. Create parent directories, then `jj workspace add`
+01. Ask for [hook approval](configuration.md#hook-approvals) if needed. Declining or running without
+    a terminal and with unapproved hooks stops creation before the first snapshot. With `JI_LOG=1`,
+    ji has already opened `.ji/subprocess.log` in the current workspace.
+02. Check the workspace name, destination, and bookmark. ji refuses a taken workspace name, an
+    occupied destination, or a final path component that is invalid UTF-8 or contains a control
+    character. It also refuses an empty bookmark name, whitespace or control characters in it, a
+    [taken name](troubleshooting.md#create-errors-with-bookmark-name-already-exists), a
+    [shared name](troubleshooting.md#two-bookmarks-match-one-workspace), or a
+    [ref named like a revision ID](troubleshooting.md#refusing-to-mutate-while-a-ref-is-named-like-a-revision-id).
+    For `--nested`, ji then prepares `.ji/.gitignore` and `.ji/workspaces/.gitignore` in the current
+    workspace.
+03. Snapshot the current workspace and capture its Finder metadata.
+    A [stale working copy](troubleshooting.md#workspace-name-at-path-is-stale) stops creation.
+04. Create any missing parent directories and the destination directory
+05. Resolve and classify the revision, step the source forward if needed, and run `jj workspace add`
 06. Repair source staleness and restore Finder metadata
 07. Attempt to create the bookmark, then export Git refs if the anchor workspace is colocated
 08. Write `[templates]` files ([see configuration](configuration.md))
 09. Run `[pre-start]` hooks sequentially, stopping at the first failure
 10. Spawn `[post-start]` hooks in the background
-11. Write a `cd` directive for the shell wrapper
+11. Write a `cd` directive for the shell wrapper or print the path for `--nested`
 
-On the CLI, a failure at any step from 3 through 9 unwinds what has been done — bookmark,
-registration, destination directory, and the source workspace's revision — and exits non-zero. The
-exceptions are the ones the unwind cannot reach and says so: a `[pre-start]` hook that changed the
-destination before failing keeps it, hook side effects outside the destination stand, and the
-snapshots in step 3 are ordinary repository operations that are never undone. Step 10 never unwinds
-anything: a `[post-start]` hook that fails to *start* is reported and the exit status is unchanged,
-and no exit code is collected from one that starts.
+Wait for `ji new` to return before writing in the destination.
+A failure during steps 4–9 can cause ji to remove the directory as it undoes the creation.
+The snapshots and any hook effects outside the destination stand.
+Read stderr to see what remains.
+If a `[post-start]` hook fails to start, ji warns without changing the exit status.
+It does not collect exit codes from background hooks.
 
 Step 6's staleness repair is reported rather than fatal — the workspace exists and is usable, and a
 source left stale is fixed with `jj workspace update-stale`.
 
-Step 7 exports before templates and hooks run, so hooks can read the bookmark with Git.
-An export failure warns and creation continues.
-Because ji can no longer prove that the operation head is the one it left,
-a later failing hook keeps the workspace registration and directory instead of removing them.
-On every exit, including after an unwind,
-ji exports any further mutations it dispatched with `--ignore-working-copy`
-when the anchor is colocated.
-An export failure preserves the original creation error and adds context;
-it never triggers an unwind.
+Step 7 exports before templates and hooks run, so hooks can read the bookmark with Git. An export
+failure warns and creation continues. If ji cannot verify the operation head after an export
+failure, a later hook failure leaves the workspace registered and its directory in place. On every
+exit, including after an unwind, ji exports any further mutations it dispatched with
+`--ignore-working-copy` when the anchor is colocated. An export failure preserves the original
+creation error and adds context; it never triggers an unwind.
 
-The TUI diverges from step 7 onward: it keeps the workspace and reports each failure as a status
-warning instead. Failing to build the hook variables skips steps 8-10 on both surfaces, since there
-is nothing to expand them with.
+The TUI allows a taken bookmark name in step 2.
+From step 7 on, it keeps the workspace and reports failures as status warnings.
+If ji cannot build the hook variables, it skips steps 8–10 on both surfaces.
 [concepts.md](concepts.md#creating-a-workspace) has the per-surface table and the rules governing
 what the unwind will and will not remove;
 [troubleshooting.md](troubleshooting.md#a-ji-new-failed-part-way-through) has the recovery matrix
 for what survives.
 
-`ji-author`, if set, rewrites the author of the `(ji::step-forward)` revision from step 4 — not the
-new workspace's own working-copy commit.
+If set, `ji-author` rewrites only the author of the `(ji::step-forward)` revision from step 5.
+
+### Taking turns in one repository
+
+Several agents can request new workspaces or close into the same target concurrently.
+A repository lock serializes `ji new`, `ji sync`, `ji transfer`, and `ji close`.
+The TUI uses the same lock for changes except Split, which can leave an editor open.
+The CLI holds the lock through file deletion.
+The TUI releases it while asking about deletion and takes it again to check and remove the files.
+
+The lock is advisory and uses the repository directory itself.
+On volumes without support for this lock, ji proceeds without it.
+After a second of waiting, the CLI prints a notice on stderr.
+Before creating, ji checks hook approval again.
+
+ji releases the lock before `[pre-start]`, so hooks can overlap.
+If a hook fails, the CLI takes the lock again to unwind.
+If it cannot, it keeps the workspace and reports what remains on stderr.
+
+Plain `jj` commands and file edits do not wait for ji.
+When another writer interferes, ji makes up to five attempts at jj commands it can safely repeat.
+If contention persists, the command can fail with jj's own error.
 
 ---
 
@@ -225,8 +264,9 @@ new workspace's own working-copy commit.
 ji close [TARGET] [--source <SOURCE>] [--method <METHOD>] [--delete-files]
 ```
 
-Integrate a workspace's work into a target, then forget the workspace. The two disposal methods do
-not integrate: `abandon` discards the work, and `detach` keeps it while forgetting the workspace.
+Forget the source workspace, then integrate its work into the target.
+The disposal methods skip integration.
+`detach` keeps the work and `abandon` discards only revisions no other workspace uses.
 
 ### Arguments and flags
 
@@ -241,32 +281,44 @@ The disposal methods do not require a target. If you pass one anyway it is still
 unknown name errors — but nothing uses it.
 
 > **The `default` workspace can't be closed.** `ji close` refuses it, whether as the cwd source or
-> via `--source default`, mirroring the TUI: closing it would remove the repository root.
+> via `--source default`. ji also [refuses to forget](troubleshooting.md#refused-to-forget) a
+> workspace whose linked Git worktree jj uses to open the repository, even if you keep its files.
+
+### Deleting files
+
+With `--delete-files`, ji checks the source before closing and again before deletion. It refuses if
+the recorded path is a symlink, the directory belongs to a different workspace, or it contains this
+repository or the Git entry jj uses to open it. Another workspace inside also blocks deletion, even
+if moved, broken, or unregistered. The two searches cover the entire directory and can take several
+seconds on a large tree.
+
+A [refusal before close](troubleshooting.md#refusing-to-delete) leaves the workspace open. A
+[refusal at deletion](troubleshooting.md#workspace-directory-not-removed-after-close) keeps the
+files and reports the reason. Both [exit non-zero](#exit-status).
 
 ### Methods
 
-| Method         | Target required | Description                                                                                             |
-| -------------- | --------------- | ------------------------------------------------------------------------------------------------------- |
-| `adaptive`     | yes             | Picks `fast-forward` or `merge` from the sync state — see [operations.md](operations.md#close-adaptive) |
-| `merge`        | yes             | Merge whose parents are the two workspaces' effective heads; the target's `@` **is** the merge          |
-| `squash`       | yes             | Squashes the source's revisions into one, then merges                                                   |
-| `fast-forward` | yes             | Moves the target's `@` onto the source's effective head with `jj edit`, creating nothing                |
-| `detach`       | no              | Forgets the workspace and **keeps its revisions**, removing only unreferenced trivial heads             |
-| `abandon`      | no              | Forgets the workspace and abandons its revisions, capped at 50                                          |
+| Method         | Target required | Description                                                                                                   |
+| -------------- | --------------- | ------------------------------------------------------------------------------------------------------------- |
+| `adaptive`     | yes             | Picks `fast-forward` or `merge` from the sync state — see [operations.md](operations.md#close-adaptive)       |
+| `merge`        | yes             | Merge whose parents are the two workspaces' effective heads; the target's `@` **is** the merge                |
+| `squash`       | yes             | Squashes the source's own revisions into one, then merges                                                     |
+| `fast-forward` | yes             | Moves the target's `@` onto the source's effective head with `jj edit`, creating nothing                      |
+| `detach`       | no              | Keeps the work and [cleans up trivial heads](operations.md#close-detach)                                      |
+| `abandon`      | no              | [Abandons up to 50 revisions](operations.md#close-abandon), preserving revisions shared with other workspaces |
 
-The CLI accepts any method in any sync state; only the TUI filters the list it offers. Every forced
-combination runs except one: both squash methods need revisions to squash, so forcing them when the
-source has none of its own (`InSync` or `TargetOnly`) fails while planning and mutates nothing.
-Forcing `fast-forward` when the target has newer work moves the target backwards; the displaced
-revisions survive as an anonymous branch. See
+The CLI accepts explicit methods in any sync state. Both close and transfer
+[refuse a squash](operations.md#transfer-squash) if the source has no revisions of its own. Forcing
+`fast-forward` when the target has newer work moves the target backwards; the displaced revisions
+survive as an anonymous branch. See
 [what "Available in" means](operations.md#what-available-in-means).
 
 For diagrams and the jj command sequences, see [operations.md](operations.md).
 
-> **Close is not atomic.** The source workspace is forgotten *before* the merge, squash, or edit
-> runs, so a later failure leaves it already gone. `--method abandon` is the exception to the
-> exception: it checks its 50-revision cap before the forget, so an over-cap workspace is refused
-> intact. See [failure boundaries](operations.md#failure-boundaries).
+> **Close is not atomic.** ji forgets the source workspace before merging, squashing, or editing.
+> If the source changes, ji can stop
+> [before or after `jj workspace forget`](operations.md#close-methods).
+> See [failure boundaries](operations.md#failure-boundaries).
 >
 > **Bookmark handling.** The CLI issues no advance or delete command for bookmarks other than the
 > singular one, which is still managed automatically. That describes ji's commands, not the outcome
@@ -284,7 +336,7 @@ ji close default
 # Squash a specific workspace into another, deleting its files
 ji close main --source feature-login --method squash --delete-files
 
-# Abandon a workspace and its revisions
+# Abandon a workspace and its own revisions
 ji close --method abandon
 ```
 
@@ -316,7 +368,7 @@ Move work between two workspaces. Both remain open afterward — that is the dif
 | `fast-forward-target` | Move the target onto a new `(ji::fast-forward)` child of the source's effective head                |
 | `fast-forward-source` | The mirror image                                                                                    |
 | `rebase`              | Replay the source's revisions onto the target's effective head, preserving their shape              |
-| `squash`              | Squash the source's revisions into one, then merge with the target                                  |
+| `squash`              | Squash the source's own revisions into one, then merge with the target                              |
 
 `rebase` is linear only if the source's own revisions are; `--source roots(...)` carries descendants
 and preserves their topology.
@@ -470,7 +522,7 @@ shadowed by) another `ji.fish` on `$fish_complete_path`, and how to resolve it.
    - Without `--source`: the workspace containing your current directory — ji resolves the workspace
      root, so a subdirectory works. Errors if you are not inside a workspace.
 2. **Target**
-   - With a positional `TARGET`: looked up by **exact** workspace name.
+   - `TARGET` is positional even with `--source`. ji looks it up by **exact** workspace name.
    - Without one: the `default` workspace, at the repository root. Errors if it cannot be found.
      **Exception:** for `close` this fallback applies only when `--source` is given; a bare
      non-disposal `ji close` (no target, no `--source`) errors and asks for a target.
@@ -478,15 +530,24 @@ shadowed by) another `ji.fish` on `$fish_complete_path`, and how to resolve it.
 Both lookups are exact-match, and a miss reports `workspace '<name>' not found`. The prefix and
 bookmark matching described under [`ji switch`](#ji-switch) applies to that command only.
 
+`transfer` and close methods that use a target
+[require distinct workspaces](troubleshooting.md#source-and-target-are-the-same-workspace).
+Syncing a workspace with itself reports that it is already in sync.
+If the [directories have traded places](troubleshooting.md#the-directories-may-have-been-moved),
+ji refuses to use them.
+
 ## Stale working copy detection
 
 Before a mutating operation, ji checks whether the workspace's working copy is stale — jj's term for
 a working copy that has not been updated to the current operation, most often because its own
-working-copy commit was rewritten from another workspace. On a stale error ji prints:
+working-copy commit was rewritten from another workspace. If an entry snapshot fails because the
+workspace is stale, ji
+[names the workspace and its path](troubleshooting.md#workspace-name-at-path-is-stale). For other
+stale errors you may see the following message.
 
 ```text
 (ji)::stale working copy is stale — another tool modified the repo.
 Fix with: jj workspace update-stale
 ```
 
-and exits 1. See [troubleshooting.md](troubleshooting.md).
+ji exits 1. See [troubleshooting.md](troubleshooting.md).

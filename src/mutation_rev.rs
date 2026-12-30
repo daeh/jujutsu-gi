@@ -17,7 +17,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 
 use crate::jj_json;
-use crate::jujutsu;
+use crate::jujutsu::{self, GitRef, GitRefKind};
 use crate::workspace_link::RepoContext;
 
 /// One exact operand. Which kind a call site uses is its own decision: a
@@ -45,10 +45,33 @@ impl MutationRev {
         Self(format!(r#""{}"@"#, jujutsu::escape_revset_string(name)))
     }
 
+    /// This revision, or nothing once one of the workspaces has moved. jj
+    /// evaluates the operators after its own working-copy snapshot.
+    pub(crate) fn guarded(&self, heads: &[(&str, &str)]) -> Result<String> {
+        Ok(format!("{}{}", self.0, only_while_on(heads)?))
+    }
+
     /// The revset text to pass to jj.
     pub fn as_arg(&self) -> &str {
         &self.0
     }
+}
+
+/// Build a revset suffix that makes the operand empty if any workspace
+/// has moved from its expected commit.
+///
+/// When `"w"@ & C` selects `C`, its ancestors include the root, so their
+/// descendants include every revision. When the intersection is empty,
+/// so is the entire expression.
+pub(crate) fn only_while_on(heads: &[(&str, &str)]) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut end = String::new();
+    for &(name, id) in heads {
+        let ws = MutationRev::workspace_head(name);
+        let commit = MutationRev::commit(id)?;
+        write!(end, " & ((::({} & {}))::)", ws.as_arg(), commit.as_arg())?;
+    }
+    Ok(end)
 }
 
 /// `revs` as one revset, `a | b | …`. The union operator is not aliasable.
@@ -111,9 +134,36 @@ struct RefNamesRecord {
     tags: Vec<String>,
 }
 
+/// Whether `name` has the form of a full change or commit id.
+pub(crate) fn is_id_shaped(name: &str) -> bool {
+    jujutsu::is_change_id(name) || jujutsu::parse_preserved_commit_id(name).is_ok()
+}
+
+/// Refuse to create a bookmark named like a full id.
+pub(crate) fn refuse_id_shaped_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !is_id_shaped(name),
+        "bookmark name '{name}' has the form of a full change or commit id, so jj would resolve \
+         that id to the bookmark; choose another name"
+    );
+    Ok(())
+}
+
 /// Refuse while any local bookmark or tag is named like a full id, which
 /// would capture a [`MutationRev`] (jj resolves tags, then bookmarks, then ids).
+///
+/// Pending Git refs count too, remote branches included: a live jj command
+/// imports them, and can turn a new remote branch into a local bookmark, before
+/// it resolves its operands.
 pub fn refuse_id_shaped_refs(ctx: &RepoContext) -> Result<()> {
+    let git = jujutsu::pending_git_refs(ctx, |r| is_id_shaped(&r.name))
+        .context("checking for refs named like revision ids")?;
+    refuse_id_shaped_refs_among(ctx, &git)
+}
+
+/// [`refuse_id_shaped_refs`] for a caller that has already read the pending
+/// Git refs.
+pub(crate) fn refuse_id_shaped_refs_among(ctx: &RepoContext, git: &[GitRef]) -> Result<()> {
     let revset = format!("bookmarks({ID_SHAPED}) | tags({ID_SHAPED})");
     let out = jujutsu::run_jj_read(
         ctx,
@@ -127,25 +177,55 @@ pub fn refuse_id_shaped_refs(ctx: &RepoContext) -> Result<()> {
         ],
     )
     .context("checking for refs named like revision ids")?;
-    let mut names: Vec<String> = Vec::new();
+    let mut found: Vec<String> = Vec::new();
     for record in jj_json::json_lines::<RefNamesRecord>(&out, "id-shaped refs")? {
-        names.extend(
-            record
-                .bookmarks
-                .into_iter()
-                .chain(record.tags)
-                .filter(|name| {
-                    jujutsu::is_change_id(name) || jujutsu::parse_preserved_commit_id(name).is_ok()
-                }),
-        );
+        for name in record.bookmarks.iter().filter(|name| is_id_shaped(name)) {
+            found.push(format!(
+                "bookmark '{name}' (rename it: `jj bookmark rename {name} <new-name>`)"
+            ));
+        }
+        for name in record.tags.iter().filter(|name| is_id_shaped(name)) {
+            found.push(format!("tag '{name}' (delete it: `jj tag delete {name}`)"));
+        }
     }
+    found.extend(
+        git.iter()
+            .filter(|r| is_id_shaped(&r.name))
+            .map(describe_pending),
+    );
+    // A conflicted bookmark is listed once for each of its targets.
+    found.sort();
+    found.dedup();
     anyhow::ensure!(
-        names.is_empty(),
-        "refusing to mutate while a bookmark or tag is named like a revision id ({}); \
-         rename it, since jj would resolve that id to the ref instead",
-        names.join(", ")
+        found.is_empty(),
+        "refusing to mutate while a ref is named like a revision id, since jj would resolve that \
+         id to the ref instead: {}",
+        found.join("; ")
     );
     Ok(())
+}
+
+/// A pending id-shaped Git ref, with a command that clears it from any
+/// workspace of the repository, colocated or not.
+fn describe_pending(git_ref: &GitRef) -> String {
+    const GIT: &str = r#"git --git-dir "$(jj --ignore-working-copy git root)""#;
+    let GitRef { kind, remote, name } = git_ref;
+    match kind {
+        GitRefKind::Branch => {
+            format!("Git branch '{name}' (rename it: `{GIT} branch --move {name} <new-name>`)")
+        }
+        GitRefKind::Tag => format!("Git tag '{name}' (delete it: `{GIT} tag --delete {name}`)"),
+        // Renaming it would need the remote. Once jj knows the branch and does
+        // not track it, it cannot become a local bookmark.
+        GitRefKind::RemoteBranch => {
+            let config = format!(r#"remotes."{remote}".auto-track-bookmarks="~*""#);
+            format!(
+                "remote branch '{name}' on '{remote}' (import it untracked: \
+                 `jj git import --config {}`)",
+                jujutsu::shell_quote_word(&config)
+            )
+        }
+    }
 }
 
 #[cfg(test)]

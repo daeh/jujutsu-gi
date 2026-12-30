@@ -5,6 +5,9 @@
 **Symptom:** `ji switch`/`new`/`close` did its work but the shell's `pwd` did not change; `ji`
 printed a `(ji)::cd …` note.
 
+[`ji new --nested`](cli.md#nested-workspaces) deliberately leaves the shell in place and prints the
+path.
+
 **Cause:** `ji` can only change the parent shell's directory when its wrapper is active. The note
 says why it couldn't, and what to do:
 
@@ -70,17 +73,17 @@ Only explicit `Enter` and `a` saves in the diff dialog write `.ji/diffs/`.
 
 ---
 
-## "workspace <name> at <path> is stale"
+## `workspace <name> at <path> is stale`
 
-**Symptom:** close, transfer, or sync refuses with:
+**Symptom:** `ji new`, close, transfer, or sync reports the stale workspace and the repair command.
 
 ```text
 workspace <name> at <path> is stale. Run `jj workspace update-stale` in <path> and then retry.
 ```
 
-**Cause:** the workspace was already stale,
-or the operation's source descends from a workspace with pending edits.
-Capturing those edits can rebase the source and leave its working copy stale.
+**Cause:** the workspace was already stale. During close, transfer, or sync, capturing pending edits
+in an ancestor can also rebase the source and leave it stale. `ji new` stops before adding the
+workspace. The TUI's Create dialog can report either `default` or the selected source.
 
 **Fix:** run `jj workspace update-stale` in the named directory.
 Updating clears this workspace's stale-state refusal.
@@ -193,9 +196,50 @@ It refuses a foreign, malformed, unreadable, or unresolvable gitlink.
 It also refuses when the root jj would act on is the primary workspace,
 the gitlink names the repository's own Git directory, or jj cannot render the recorded root.
 
-**Fix:** inspect the path and follow the refusal's guidance:
-"If the directory is this repository's, run `jj workspace forget <name>` yourself;
-if it is another repository's, move it away first".
+If the error ends with "This repository is opened through this directory, so ji cannot close it",
+keep that workspace. Forgetting a linked Git worktree can unlink the very `.git` file jj uses to
+open the repository. Omitting `--delete-files` does not prevent that.
+
+For other refusals, check which repository owns the directory before following the repair
+instructions in the error.
+
+---
+
+## "The directories may have been moved"
+
+`ji sync`, `ji transfer`, and `ji close` check each workspace they use before taking the entry
+snapshots. If the directory registered for one workspace belongs to another, ji reports the path and
+both names. This can happen when two workspace directories have traded places, even if you plan to
+keep the files.
+
+Use `jj workspace root --name <name>` to check each recorded path.
+Put the directories back in their registered locations before retrying.
+
+---
+
+## "refusing to delete"
+
+The [deletion check](cli.md#deleting-files) failed before close.
+The workspace is still registered.
+
+- If the message lists other workspaces, close or move those first. Check the paths even for
+  workspaces missing from `jj workspace list`. A previous close may have left a directory containing
+  `.jj`. [Repair](#was-skipped-by-this-operations-protection-snapshot) broken registrations before
+  closing them.
+- If the directory belongs to a different workspace, put the directories back.
+  If ji cannot read part of the tree, fix that before retrying.
+- To keep the files, omit `--delete-files` or switch deletion off with `k` in the TUI.
+  A [refusal to forget](#refused-to-forget) still applies.
+
+For `(ji)::removing refused`, the [close already ran](#workspace-directory-not-removed-after-close).
+
+---
+
+## ".ji is a symbolic link"
+
+ji reports `.ji is a symbolic link; replace it with a directory`. Replace the link with a real
+directory so ji can write its state. The TUI cannot start with a linked state directory. `JI_LOG=1`
+warns and logs nothing if the current workspace's `.ji` is a link.
 
 ---
 
@@ -251,6 +295,17 @@ accept no change ID prefixes and no bookmark names.
 
 ---
 
+## "source and target are the same workspace"
+
+`ji transfer` and close methods that use a target require two different workspaces.
+Check `ji ls` and pass the intended target as a positional argument, even with `--source`.
+If you give `--source` alone, the target defaults to `default`.
+
+`ji sync` with the same workspace reports "already in sync".
+`detach` and `abandon` ignore the target after looking up its name.
+
+---
+
 ## "ambiguous target '<target>': matches ..."
 
 **Symptom:** `ji switch` errors with a list of candidates.
@@ -279,10 +334,10 @@ adaptive entry is missing from the TUI dialog.
 | Nothing — the workspaces already agree                    | Nothing. `InSync` means the work is already there        |
 | To bring the *target's* newer work into the source        | `ji transfer --method fast-forward-source`, or `ji sync` |
 | To discard the source and keep its revisions in the graph | `ji close --method detach`                               |
-| To discard the source and its revisions                   | `ji close --method abandon`                              |
+| To discard the source and its own revisions               | `ji close --method abandon`                              |
 
-**Do not simply "pick a specific method" to get past the error.** The CLI accepts any method in any
-sync state and runs it; only the TUI filters the list. Forcing `close --method fast-forward` in
+**Do not simply "pick a specific method" to get past the error.** The CLI accepts explicit methods
+in any sync state, subject to each method's checks. Forcing `close --method fast-forward` in
 `TargetOnly` moves the target *backwards* onto the source's older revision, and the target's newer
 work survives only as an anonymous branch. Parser acceptance is not a safety recommendation.
 
@@ -312,16 +367,32 @@ Aliases ji does not use, such as the `trunk()` alias `jj git clone` writes, are 
 
 ---
 
-## "refusing to mutate while a bookmark or tag is named like a revision id"
+## "refusing to mutate while a ref is named like a revision id"
 
-**Symptom:** an operation or a TUI bookmark action fails before changing anything, naming a bookmark
-or tag.
+jj resolves a tag or bookmark before a full change or commit ID with the same name. That could send
+a command to the wrong revision. Creation, split, sync, transfer, close, and TUI bookmark actions
+check for these names. Pending Git branches and tags count too, including remote branches jj could
+turn into local bookmarks.
 
-**Cause:** ji passes full change and commit ids to jj, and jj looks a name up as a tag or bookmark
-before it looks it up as an id, so a ref named like a full id would make jj act on the wrong
-revision.
+Follow the advice for each ref named in the error.
+For a bookmark, use `jj bookmark rename <name> <new-name>`.
+For a tag, check what it points to before considering deletion.
+For a pending remote branch, the error gives a command to import it untracked.
 
-**Fix:** rename the bookmark or tag (`jj bookmark rename <old> <new>`).
+`ji new` and the TUI's create-bookmark action also refuse a proposed bookmark name that looks like a
+full revision ID. Choose a different name.
+
+---
+
+## Two bookmarks match one workspace
+
+When ji turns a bookmark into a workspace name, it replaces `/` with `-`. For example, `feat/x` and
+`feat-x` both give `feat-x`. `ji new` refuses to create such a pair, including when the other name
+is a Git branch jj has yet to import.
+
+If both bookmarks exist, ji reports `'feat-x' is ambiguous — these bookmarks all sanitize to it` and
+lists the matches. Rename the **other** bookmark so the workspace keeps its own. For example, if you
+created the workspace with `ji new feat/x`, use `jj bookmark rename feat-x other-feature` and retry.
 
 ---
 
@@ -329,17 +400,11 @@ revision.
 
 **Symptom:** an operation fails immediately after confirmation.
 
-**Cause:** the repository's operation head moved between ji computing the sync state and executing
-the operation — usually another process running a jj command in parallel.
+**Cause:** the operation log or the plan changed while ji was checking the repository.
+See [operation-log validation](operations.md#operation-log-validation) for which changes matter.
 
-Close and transfer abort on **any** movement, because their plan spans revisions, bookmarks, and
-target entries beyond the recorded sync state and cannot be proven still valid. Sync re-detects and
-continues if the whole recomputed plan is equivalent *and* its bookmark plan's inputs still hold —
-the same singular bookmarks resolving the same way, and each planned destination still naming
-exactly one visible commit. It aborts the same way if either check fails.
-
-**Fix:** retry. ji recomputes against the fresh repository state. See
-[operation-log validation](operations.md#operation-log-validation).
+**Fix:** retry so ji can plan from the current state. If the error says the workspace was forgotten,
+[restore it first](#close-stopped-after-forgetting-the-workspace).
 
 ---
 
@@ -357,19 +422,34 @@ delimiters).
 
 ## Workspace directory not removed after close
 
-**Symptom:** `ji close` succeeds but the workspace directory is still on disk.
+The CLI keeps the directory unless you pass `--delete-files`.
+The TUI keeps it if you switch deletion off or decline the confirmation.
 
-**Cause:** `--delete-files` was not passed (CLI) or `k` was not toggled (TUI); the directory could
-not be located, in which case ji silently skips the removal; or the removal itself failed, which is
-printed to stderr and exits non-zero.
+If you see `(ji)::removing refused`, ji closed the workspace but the final check stopped deletion.
+For example, another workspace may have appeared inside it, or someone may have restored the
+registration. Read the reason before removing anything by hand. Check the directory's identity and
+contents, including ignored files. Make sure it contains neither the repository nor any workspace
+and save any files you need.
 
-**Fix:** pass `--delete-files` on the next close, or remove the directory yourself. Check the path
-first — `rm -rf` on a mistyped path is unrecoverable:
+---
 
-```console
-ls <path>          # confirm it is the workspace you mean, and that it is gone from jj
-rm -rf <path>
-```
+## Close stopped after forgetting the workspace
+
+Check `jj op log` before retrying. Use the operation IDs from the failed close.
+
+- **The next step was refused.** Run `jj op revert <operation>` with the ID of the
+  `forget workspace` operation. This restores the registration and keeps intervening work.
+  If ji described an empty merge before forgetting the workspace, that description stays.
+- **The squash succeeded and the merge was refused.** Revert the two operations newest first.
+  Run `jj op revert <operation>` with the squash operation's ID, then run it again with the
+  `forget workspace` operation's ID. This keeps any edits saved between steps.
+- **jj reported another error.** jj may have recorded the step before it failed.
+  For example, a merge can succeed even if jj cannot write the files.
+  Read jj's error and check which operations appear in the log before deciding what to revert.
+
+Reverting an operation does not restore the Git worktree link.
+If the workspace had a `.git` file, run `jj git colocation enable` inside it after restoring
+its registration.
 
 ---
 
@@ -399,13 +479,17 @@ project runner instead of a `[post-start]` hook.
 
 **Fix:**
 
-- Press `Y` to redo.
-- Or open the op log pane (`o`), select the desired operation, and press `R` to restore to it.
+- Press `Y` to restore the recorded end of the action.
+  That can be too early for [edits saved later](#undo-reverted-someone-elses-work-too).
+- Press `o` to open the operation log and select the operation that includes the work you need.
+  Press `R`, then confirm with `Enter`.
 - From the shell, `jj op log` and `jj op restore <id>` expose the same history.
 
-**Note:** `Z` / `Y` traverse only actions ji itself initiated from the TUI, recorded in
-`.ji/action-history.json`. CLI runs are not recorded, nor is an action whose operation head did not
-move. To undo something ji did not do, use the op log pane (`o`) or `jj op restore` directly.
+`Z` and `Y` follow the TUI actions in `.ji/action-history.json`.
+CLI runs and actions that did not move the operation head are absent.
+Before a restore, [ji checks for other work](tui.md#undo--redo), including pending file edits.
+A second undo also checks the gap between recorded actions, even after a restart.
+Only Git exports can intervene without a question.
 
 **What undo cannot bring back.** `jj op restore` restores jj's state and nothing else. Deleted
 workspace directories, generated template files, restored xattrs, completed hook side effects, and
@@ -421,31 +505,40 @@ If the workspace directory still exists, run `jj git colocation enable` inside i
 
 ## Undo reverted someone else's work too
 
-**Symptom:** pressing `Z` reverted jj operations that ji did not perform.
+**Symptom:** pressing `Z` reverted another person's file edits or jj operations.
 
-**Cause:** undo restores the repository to the operation recorded *before* the ji action. Any jj
-operation that happened between then and now — from another shell, an editor, or an agent — is
-inside that span and gets reverted with it. ji warns when it detects this before you confirm.
+**Cause:** `Z` restores the whole repository to the operation recorded before the action.
+Before undo or redo, ji snapshots pending edits in usable, non-stale workspaces.
+The [confirmation](tui.md#undo--redo) covers snapshots and other operations except Git exports.
+It does not list them. Work done during the action itself can fall inside the recorded span.
 
-**Fix:** `Y` to redo, or use the op log pane (`o`) to restore to a specific operation instead.
+**Fix:** Press `Esc` to cancel, then `o` to inspect the operation log.
+If you already confirmed, look for the last operation that still includes the missing work.
+Press `s` in the log to show snapshots, which are hidden by default.
+Select the operation you need, press `R`, and confirm with `Enter`.
+`Y` restores the recorded end of the action, which can predate that work.
 
 ---
 
-## Create errors with "bookmark already exists"
+## Create errors with `bookmark '<name>' already exists`
 
-**Symptom:** `ji new <bookmark>` fails because a bookmark with that name already exists elsewhere in
-the repo.
+`ji new` checks for a taken bookmark or a pending Git branch of the same name before the first
+snapshot. Choose a different name, or use `ji new <bookmark> --create-if-necessary` to switch to a
+matching workspace. The TUI can create the workspace without the taken bookmark and warns you.
 
-**Fix:** choose a different bookmark name, or delete the existing bookmark first
-(`jj bookmark delete <name>`). If you wanted to resume work on that bookmark instead of creating a
-new workspace, use `ji new <bookmark> --create-if-necessary`, which switches to an existing
-workspace when the bookmark name already matches one.
+A remote Git branch awaiting import also takes the name if it matches exactly.
+With automatic tracking, jj can create a local bookmark when it imports the branch.
+Run `jj git import` first, then check `jj bookmark list`.
 
-**Nothing was left behind.** A name already in use is caught by the preflight, before the first
-snapshot, so the CLI refuses without creating a workspace or moving anything. (In the TUI the
-workspace is created and reported as having no bookmark, which is that surface's policy for every
-bookmark failure.) A bookmark that fails *later* — a name jj refuses to parse, say — is different:
-the CLI unwinds the whole creation, so there is again nothing to clear up.
+"Tracked remote bookmarks exist for deleted bookmark" means the local bookmark was deleted but jj
+still tracks a remote bookmark of that name. `ji new` stops before creation. Inspect
+`jj bookmark list --tracked`. Use `jj bookmark set` to restore the local bookmark.
+To stop tracking it, run the `jj bookmark untrack` command ji prints in the error.
+The TUI treats this as a taken name.
+
+When creating a workspace, ji refuses empty bookmark names and names containing whitespace or
+control characters. ji quotes names that jj would otherwise interpret differently. If the bookmark
+command itself fails after creation, [check the unwind report](#a-ji-new-failed-part-way-through).
 
 ---
 
@@ -454,18 +547,15 @@ the CLI unwinds the whole creation, so there is again nothing to clear up.
 **Symptom:** `ji close --method abandon` fails with
 `refusing to abandon N revisions (safety cap is 50)`.
 
-**Cause:** `abandon` discards every revision in the source workspace's `default@`-relative set, so
-ji caps it at 50 (`MAX_DESTRUCTIVE_REVISIONS`) on the assumption that a larger set means the
-selection is wrong, not that you meant it.
+**Cause:** More than 50 revisions remain in `default@.."<source>"@`
+after excluding revisions shared with another workspace.
+ji checks the [cap](operations.md#close-abandon) before forgetting the source,
+so the workspace stays registered and nothing is discarded.
 
-**Nothing was destroyed.** The cap is checked before the workspace is forgotten, so the workspace is
-still registered, its directory is still on disk, and every revision survives. No recovery is
-needed.
-
-**Fix:** if the set really is that large and you want it gone, narrow it first — close or transfer
-part of the work so fewer revisions are unique to this workspace — or discard the revisions yourself
-with `jj abandon`, which has no such cap. If the set looks wrong, `ji ls` shows what ji believes is
-unique to the workspace.
+**Fix:** select abandon in the [TUI close dialog](tui.md#close-and-transfer) to review the exact
+set. The main revision list can include shared work. Transfer work you want to keep to another
+workspace, then review the set again. Use `--method detach` if you only want to forget the
+workspace.
 
 ---
 
@@ -474,10 +564,9 @@ unique to the workspace.
 **Symptom:** `ji new` errored. On the CLI it usually reports an unwind alongside the failure; in the
 TUI the workspace exists and a warning explains what did not.
 
-**Cause:** creation is not transactional, and the two surfaces answer a failure differently.
-`ji new` unwinds what it did and stops; the TUI unwinds only through `jj workspace add`, after which
-it keeps the workspace and reports. [concepts.md](concepts.md#creating-a-workspace) has the
-per-surface table.
+**Cause:** the CLI tries to undo the creation. Once `jj workspace add` succeeds, the TUI keeps the
+workspace and reports errors. [concepts.md](concepts.md#creating-a-workspace) has the per-surface
+table.
 
 **Read the error first.** A CLI failure names each unwind step and its outcome — what was forgotten,
 what was removed, and anything that could not be. That is the authoritative account of what is left.
@@ -492,20 +581,20 @@ jj bookmark list           # was the bookmark created?
 
 **What can survive a CLI unwind, and why:**
 
-| Residue                                                 | Why it remains                                                                                                                                                |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Anything a `[pre-start]` hook did outside the workspace | The unwind removes ji's directory, not a hook's effects elsewhere                                                                                             |
-| The destination directory, with the hook's output       | A `[pre-start]` hook that changed it before failing keeps it, so its work is not thrown away                                                                  |
-| The destination directory, empty of hook output         | It was replaced, ji could not verify ownership, or the hook-output inventory was too large or unreadable                                                      |
-| The workspace registration *and* its directory          | The forget failed, and removing a still-registered workspace's directory would orphan it: run `jj workspace forget <name>` by hand, then remove the directory |
-| Empty parent directories on the path                    | A directory was replaced, could not be verified, or could not be removed; ji removes only unchanged, empty parents it created                                 |
-| The entry and source snapshots                          | Ordinary repository operations, never undone                                                                                                                  |
-| The new workspace's own commit                          | `jj workspace add --message` describes it, and a described commit is not discardable, so forgetting the workspace leaves it                                   |
-| A `(ji::step-forward)` revision on the source           | Kept when it gained content, when something descends from or names it, or when ji could not record its identity in the first place                            |
-| The source workspace itself, unmoved                    | It had moved on — different path or different revision — so ji left it alone rather than mutating a workspace it no longer owned                              |
-| A divergent head on the source                          | jj's stale recovery preserves edits made after the step by rewriting, and restoring the original revision can leave the newer one beside it                   |
-| Running `[post-start]` processes                        | Detached and never reaped; a launch failure is reported, an exit code is not collected                                                                        |
-| Whatever a failed unwind step names                     | Each step is best-effort and reports what it could not do                                                                                                     |
+| Residue                                                 | Why it remains                                                                                                                                         |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Anything a `[pre-start]` hook did outside the workspace | The unwind removes ji's directory, not a hook's effects elsewhere                                                                                      |
+| The destination directory, with the hook's output       | ji detected changes in the directory after a `[pre-start]` hook failed                                                                                 |
+| The destination directory, empty of hook output         | It was replaced, ji could not verify ownership, or the hook-output inventory was too large or unreadable                                               |
+| The workspace registration *and* its directory          | ji could not retake the [repository lock](cli.md#taking-turns-in-one-repository), could not verify the registration, or could not forget the workspace |
+| Empty parent directories on the path                    | A directory was replaced, could not be verified, or could not be removed; ji removes only unchanged, empty parents it created                          |
+| The entry and source snapshots                          | Ordinary repository operations, never undone                                                                                                           |
+| The created workspace's own commit                      | `jj workspace add --message` describes it, and a described commit is not discardable, so forgetting the workspace leaves it                            |
+| The bookmark ji created                                 | It moved or ji could not confirm it still pointed to the workspace's original change                                                                   |
+| A `(ji::step-forward)` revision                         | It changed, has descendants or references, is in use by a workspace, or could not be verified                                                          |
+| The source workspace left in place                      | Its directory or commit changed, including a rebase or an edit saved on the step                                                                       |
+| Running `[post-start]` processes                        | Detached and never reaped; a launch failure is reported, an exit code is not collected                                                                 |
+| Whatever a failed unwind step names                     | Each step is best-effort and reports what it could not do                                                                                              |
 
 A failed Git export during creation warns and continues.
 If a later hook fails, ji cannot prove the operation head is the one it left,
@@ -517,15 +606,23 @@ If ji cannot build the hook variables it **skips template writes and all hooks**
 to expand them with. On the CLI that unwinds the creation; in the TUI a workspace with no generated
 files that ran no hooks, plus a warning, is this case.
 
-**Recovery.** Clear whatever the report named, then retry:
+**Recovery.** Check the registration, [forget refusals](#refused-to-forget), and
+[directory contents](#workspace-directory-not-removed-after-close) before cleaning up. Only forget a
+workspace or delete a bookmark if you can verify it still belongs to the failed creation. Keep any
+bookmark that moved. If the source is stale, run `jj workspace update-stale` there and check its
+files.
+
+A retained step can contain someone's work.
+Use the revision ID from the report to inspect its description, diff, and descendants.
 
 ```console
-jj workspace forget <name>      # if it is still registered
-rm -rf <the workspace path>     # if the directory was kept
-jj bookmark delete <name>       # if the bookmark was created
-jj abandon <the step-forward revision>   # if the source was stepped forward and it was kept
-jj workspace update-stale       # run in the source workspace, if it was left stale
+jj show <step>
+jj log --revision '<step>::'
 ```
+
+Leave the step alone if it contains work, its description changed, or it has descendants. Check for
+bookmarks, tags, and workspaces on it. Only use `jj abandon <step>` if it is still the original
+empty `(ji::step-forward)` revision with one parent and nothing uses it.
 
 If something appears at the destination after preflight, ji refuses to adopt it.
 If the directory is replaced after ji creates it, the unwind retains it and its registration.

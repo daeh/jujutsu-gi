@@ -274,7 +274,7 @@ impl SyncDialog {
 
     /// Build the list of jj commands that will be executed (styled for display).
     pub(crate) fn planned_commands(&self) -> Vec<Line<'static>> {
-        use super::cmd_spans::{lit, quoted_msg, rev};
+        use super::cmd_spans::{in_workspace, lit, quoted_msg, rev};
 
         let Some(target) = self.selected_target() else {
             return vec![];
@@ -296,25 +296,35 @@ impl SyncDialog {
             SyncMode::InSync => {
                 cmds.push(Line::from(vec![lit("already in sync")]));
             }
+            SyncMode::Error(ref e) => {
+                cmds.push(Line::from(vec![lit(&format!("error: {e}"))]));
+            }
+            _ if !jujutsu::portable_shell_name(src) || !jujutsu::portable_shell_name(tgt) => {
+                cmds.push(Line::from(format!(
+                    "sync workspace {} with {}",
+                    crate::approvals::render_line(src),
+                    crate::approvals::render_line(tgt)
+                )));
+            }
             SyncMode::SourceOnly => {
                 // Source has new work: fast-forward target.
                 let detail = format!("{tgt}@ to {src}@{src_short}");
                 let msg_text = jj_utils::make_desc(jj_utils::Op::FastForward, Some(&detail));
                 cmds.push(Line::from(vec![
-                    lit(&format!("[{tgt}] jj new ")),
+                    in_workspace(tgt, "jj new "),
                     rev(&src_short),
                     lit(" -m "),
                     quoted_msg(&msg_text),
                 ]));
                 if info.src_trivial_id.is_none() {
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{src}] jj new -m ")),
+                        in_workspace(src, "jj new -m "),
                         quoted_msg(&step_msg_text),
                     ]));
                 }
                 if let Some(id) = &info.tgt_trivial_id {
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{tgt}] jj abandon ")),
+                        in_workspace(tgt, "jj abandon "),
                         rev(&s(id)),
                     ]));
                 }
@@ -324,20 +334,20 @@ impl SyncDialog {
                 let detail = format!("{src}@ to {tgt}@{tgt_short}");
                 let msg_text = jj_utils::make_desc(jj_utils::Op::FastForward, Some(&detail));
                 cmds.push(Line::from(vec![
-                    lit(&format!("[{src}] jj new ")),
+                    in_workspace(src, "jj new "),
                     rev(&tgt_short),
                     lit(" -m "),
                     quoted_msg(&msg_text),
                 ]));
                 if info.tgt_trivial_id.is_none() {
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{tgt}] jj new -m ")),
+                        in_workspace(tgt, "jj new -m "),
                         quoted_msg(&step_msg_text),
                     ]));
                 }
                 if let Some(id) = &info.src_trivial_id {
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{src}] jj abandon ")),
+                        in_workspace(src, "jj abandon "),
                         rev(&s(id)),
                     ]));
                 }
@@ -366,11 +376,11 @@ impl SyncDialog {
                 // created in, so `jj new` takes no parent argument; only the
                 // target's names the merge explicitly.
                 cmds.push(Line::from(vec![
-                    lit(&format!("[{src}] jj new -m ")),
+                    in_workspace(src, "jj new -m "),
                     quoted_msg(&step_msg_text),
                 ]));
                 cmds.push(Line::from(vec![
-                    lit(&format!("[{tgt}] jj new <merge> -m ")),
+                    in_workspace(tgt, "jj new <merge> -m "),
                     quoted_msg(&step_msg_text),
                 ]));
                 // Abandon trivial tips last.
@@ -380,14 +390,11 @@ impl SyncDialog {
                 ] {
                     if let Some(id) = opt {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{ws}] jj abandon ")),
+                            in_workspace(ws, "jj abandon "),
                             rev(&s(id)),
                         ]));
                     }
                 }
-            }
-            SyncMode::Error(ref e) => {
-                cmds.push(Line::from(vec![lit(&format!("error: {e}"))]));
             }
         }
 

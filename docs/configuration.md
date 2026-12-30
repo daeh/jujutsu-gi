@@ -50,6 +50,11 @@ With the default template, a workspace for bookmark `feature/login` in repo `myp
 the same as this template and as the TUI Create dialog's path field. Absolute paths are used as
 given.
 
+[`ji new --nested`](cli.md#nested-workspaces) uses only the last component of the expanded template.
+If that component lacks `{{ bookmark }}`, ji uses the bookmark name with slashes replaced by
+hyphens. In that case ji cannot derive the bookmark from the workspace name to
+[manage it automatically](concepts.md#bookmarks).
+
 ### `log-template` — string, optional
 
 A [jj template](https://docs.jj-vcs.dev/latest/templates/) passed to `jj log --template` for the
@@ -131,14 +136,15 @@ Runs after workspace creation, before `ji` returns (CLI) or before the TUI switc
 workspace. Hooks run in key order (BTreeMap — alphabetical). A non-zero exit aborts subsequent
 hooks.
 
-Because they run in sequence, a failure part-way leaves the earlier hooks' effects in place. What
-happens to the workspace itself depends on the surface. The CLI unwinds the creation and exits
-non-zero — forgetting the workspace, and removing its directory *unless a hook changed it*, so a
-hook that failed without writing leaves nothing to clean up while one that wrote first keeps its
-output. The TUI keeps the workspace regardless, reports the failure as a status warning, and carries
-on to `[post-start]`. Neither surface undoes what a hook did outside the workspace directory. See
-[concepts.md](concepts.md#creating-a-workspace) for what "changed it" is measured by, and
-[troubleshooting.md](troubleshooting.md#a-ji-new-failed-part-way-through) for the residue.
+If a hook fails, the CLI tries to undo workspace creation and exits non-zero.
+If ji detects changes in the destination directory or cannot determine whether it changed,
+it keeps the directory.
+The workspace may also [remain registered](troubleshooting.md#a-ji-new-failed-part-way-through).
+The TUI always keeps the workspace, reports the failure as a status warning,
+and continues to `[post-start]`.
+Changes that any hook made outside the workspace directory remain in place.
+See [how ji detects changes](concepts.md#creating-a-workspace)
+and [what can remain after a failure](troubleshooting.md#a-ji-new-failed-part-way-through).
 
 ```toml
 [pre-start]
@@ -184,8 +190,8 @@ unexpanded text also means an approval covers every workspace you create from th
 rather than re-prompting because a path changed.
 
 **Approval is per repository, keyed by its canonical path.** Two clones of the same project are two
-repositories here, and each is asked once. No remote is consulted: ji never invokes `jj git`, and a
-misparsed remote list would silently share one repository's approvals with another.
+repositories here, and each is asked once. ji uses the repository path alone to look up approvals.
+It does not consult Git remotes for this check.
 
 **Where it is stored.** `${XDG_CONFIG_HOME:-~/.config}/ji/approvals.toml`, outside the repository —
 it is machine-local trust, not project configuration, and it is deliberately not something a
@@ -218,10 +224,10 @@ owner-only, or in a directory that group or world can write. A directory that is
 `0755`, which is what an ordinary `~/.config/ji` looks like — is fine; what is refused is one
 another local user could replace the file in.
 
-**What it does not promise.** Approvals are re-checked immediately before ji touches the repository,
-so an approval withdrawn while you were reading the prompt is caught. That check is point-in-time: a
-withdrawal landing immediately after it is not. And approval is a gate, not a review — ji shows you
-the command, it does not judge what the command does.
+ji rechecks approvals after acquiring the [repository lock](cli.md#taking-turns-in-one-repository).
+It detects approvals withdrawn while you were reading the prompt,
+but a withdrawal after that check can still go unnoticed.
+Review each command before approving it.
 
 Two smaller behaviors worth knowing. If the approval cannot be saved, the run you just confirmed
 still goes ahead and ji warns; nothing is remembered, so the next run asks again. And a command
@@ -291,11 +297,15 @@ touch_marker = "echo {{ change_id }} > .ji/created-at"
 same_thing = 'echo "$JI_CHANGE_ID" > .ji/created-at'
 ```
 
-**In hooks, a substituted value is quoted as one shell word.** A path or bookmark name containing
-whitespace or shell metacharacters can therefore not change how the command parses. The consequence
-is that a placeholder no longer composes inside a quoted string you wrote yourself — a
-`{{ workspace_path }}` inside `"s|…|…|g"` would insert literal quote characters into the `sed`
-pattern. Use `$JI_*` in those positions, as the `[pre-start]` example above does.
+**Use hook placeholders outside shell quotes.** Each substituted value reaches `sh` as one argument,
+even when it contains spaces or shell metacharacters.
+You can attach literal text, as in `--dir={{ workspace_path }}`.
+Adding your own quotes around a placeholder can expose part of the value as shell code.
+Inside double quotes, use `$JI_*` instead, as in the `[pre-start]` example above.
+
+A NUL byte in the command or any exported `JI_*` value prevents the hook from starting.
+This stops the remaining `[pre-start]` hooks.
+For `[post-start]`, ji reports the failure and tries the next hook.
 
 **The guarantee covers the shell ji invokes.** A hook that hands the word to something which parses
 it again — `eval`, a nested `sh -c`, an arithmetic context — is outside it; `$JI_*` is the safe form

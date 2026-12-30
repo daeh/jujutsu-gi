@@ -49,6 +49,8 @@ pub const TEMPLATE_NAMES: &[&str] = &[
     "op",
     "parents",
     "path",
+    "remote_bookmarks",
+    "remote_tags",
     "revset",
     "self",
     "stringify",
@@ -79,7 +81,10 @@ pub const REVSET_NAMES: &[&str] = &[
     "root",
     "roots",
     "tags",
+    "tracked_remote_bookmarks",
+    "untracked_remote_bookmarks",
     "visible_heads",
+    "working_copies",
 ];
 
 const ALIAS_TABLES: [(&str, &[&str]); 2] = [

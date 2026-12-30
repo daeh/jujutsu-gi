@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -35,32 +37,53 @@ pub enum EscapeMode {
     /// Substitute verbatim. For file templates and `workspace-path`, which are
     /// never spliced into a command line.
     Literal,
-    /// POSIX single-quoting, for anything handed to `sh -c`.
+    /// Quote each substitution as a shell word for `sh -c`.
     Posix,
 }
 
 /// Expand `{{ var }}` placeholders, escaping each substituted value per `mode`.
 ///
-/// `Posix` makes a value one shell word, so a path or bookmark name containing
-/// whitespace or metacharacters cannot change how the command parses. The
-/// guarantee covers the shell ji invokes: a hook that re-parses the word (via
-/// `eval`, a nested `sh -c`, arithmetic) is outside it, and should read the
-/// `JI_*` environment variables instead.
+/// In `Posix` mode, put placeholders in unquoted argument positions, including
+/// next to literal text such as `--dir={{ workspace_path }}`. The shell ji
+/// invokes receives the value as one word. Inside user-written quotes or
+/// when re-parsing a word, use the quoted `JI_*` variable at the final depth.
 ///
 /// Substituted values are never rescanned: a value that itself contains
 /// `{{ … }}`-looking text is emitted as-is rather than expanded again. Only an
 /// exact `{{ name }}` naming a known variable is replaced; unknown, unclosed,
 /// and differently-spaced placeholders are left verbatim.
-pub fn expand_with(cmd: &str, vars: &HookVars, mode: EscapeMode) -> String {
+///
+/// # Errors
+/// `Posix` rejects a NUL in the command or a value it substitutes. The hook
+/// runners also check the environment, including variables unused here.
+pub fn expand_with(cmd: &str, vars: &HookVars, mode: EscapeMode) -> Result<String> {
+    match mode {
+        EscapeMode::Literal => Ok(expand(cmd, vars)),
+        EscapeMode::Posix => {
+            anyhow::ensure!(!cmd.contains('\0'), "hook command contains a NUL byte");
+            substitute(cmd, vars, |name, value| {
+                shlex::try_quote(value)
+                    .with_context(|| format!("cannot quote hook variable {name}"))
+            })
+        }
+    }
+}
+
+/// Verbatim expansion, for file templates and `workspace-path`.
+pub fn expand(cmd: &str, vars: &HookVars) -> String {
+    let Ok(text) = substitute(cmd, vars, |_, value| {
+        Ok::<_, Infallible>(Cow::Borrowed(value))
+    });
+    text
+}
+
+fn substitute<'a, E>(
+    cmd: &str,
+    vars: &'a HookVars,
+    render: impl Fn(&str, &'a str) -> Result<Cow<'a, str>, E>,
+) -> Result<String, E> {
     const OPEN: &str = "{{ ";
     const CLOSE: &str = " }}";
-
-    let escape = |value: &str| match mode {
-        EscapeMode::Literal => value.to_string(),
-        EscapeMode::Posix => {
-            shell_escape::unix::escape(std::borrow::Cow::Borrowed(value)).into_owned()
-        }
-    };
 
     let mut out = String::with_capacity(cmd.len());
     let mut rest = cmd;
@@ -73,11 +96,12 @@ pub fn expand_with(cmd: &str, vars: &HookVars, mode: EscapeMode) -> String {
         let Some(close) = body.find(CLOSE) else {
             // Unclosed: the remainder is literal text.
             out.push_str(at_open);
-            return out;
+            return Ok(out);
         };
-        match vars.get(&body[..close]) {
+        let name = &body[..close];
+        match vars.get(name) {
             Some(value) => {
-                out.push_str(&escape(value));
+                out.push_str(&render(name, value)?);
                 rest = &body[close + CLOSE.len()..];
             }
             None => {
@@ -89,12 +113,7 @@ pub fn expand_with(cmd: &str, vars: &HookVars, mode: EscapeMode) -> String {
         }
     }
     out.push_str(rest);
-    out
-}
-
-/// Verbatim expansion, for file templates and `workspace-path`.
-pub fn expand(cmd: &str, vars: &HookVars) -> String {
-    expand_with(cmd, vars, EscapeMode::Literal)
+    Ok(out)
 }
 
 /// Environment-variable name for a template variable: `JI_` + uppercase.
@@ -104,47 +123,65 @@ fn env_var_name(key: &str) -> String {
     format!("JI_{}", key.to_uppercase())
 }
 
-/// Apply the environment for a hook process: the base environment first, then
-/// the `JI_*` overlay.
+/// Prepare the command and its environment before reporting or launching it.
+/// Even variables absent from the template must be valid in the `JI_*` overlay.
 ///
 /// `env` is `Inherited` in production, so a hook sees the user's shell
 /// environment, which is what a hook is for. Under test it is `Exact`, so the
-/// hook shell starts empty and receives only the declared `JI_*` variables.
+/// hook shell receives only the fixture environment and the `JI_*` variables.
 /// Without the base, ambient `ENV` or `BASH_ENV` would stay reachable, and
 /// either makes `sh` source arbitrary files before the hook body runs.
-fn apply_hook_env(cmd: &mut Command, env: &jujutsu::JjEnv, vars: &HookVars) {
+fn prepare_hook(
+    template: &str,
+    vars: &HookVars,
+    cwd: &Path,
+    env: &jujutsu::JjEnv,
+) -> Result<(String, Command)> {
+    let cmd = expand_with(template, vars, EscapeMode::Posix)?;
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &cmd])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // `apply_vars`, not `apply`: a hook runs *in the workspace*, and the
     // neutral working directory `apply` installs for jj would relocate
     // everything the hook writes.
-    env.apply_vars(cmd);
+    env.apply_vars(&mut command);
     for (key, value) in vars {
-        cmd.env(env_var_name(key), value);
+        let name = env_var_name(key);
+        anyhow::ensure!(
+            !name.contains('\0'),
+            "hook environment variable name {name:?} contains a NUL byte"
+        );
+        anyhow::ensure!(!value.contains('\0'), "{name} contains a NUL byte");
+        command.env(name, value);
     }
+    Ok((cmd, command))
 }
 
-/// Reverse-parse the `{{ bookmark }}` value from a workspace name using the
-/// `workspace-path` template and known variables.
-///
-/// Takes the last path component of the template, substitutes all known
-/// variables except `bookmark`, then matches the workspace name to extract
-/// the bookmark portion.
+/// The workspace name pattern after expanding all path variables except
+/// the bookmark. A path variable can itself supply the final component.
+pub(crate) fn workspace_name_pattern(
+    ctx: &RepoContext,
+    template: &str,
+    repo_name: &str,
+) -> Option<String> {
+    let vars = jujutsu::path_vars(ctx, "{{ bookmark }}", repo_name);
+    let expanded = expand(template, &vars);
+    let leaf = expanded.trim_end_matches('/').rsplit('/').next()?;
+    leaf.contains("{{ bookmark }}").then(|| leaf.to_string())
+}
+
+/// Recover the sanitized bookmark from the expanded workspace name pattern.
 pub fn derive_bookmark_from_ws_name(
+    ctx: &RepoContext,
     template: &str,
     repo_name: &str,
     ws_name: &str,
 ) -> Option<String> {
-    // Extract the last path component (the directory name pattern).
-    let name_pattern = template.rsplit('/').next()?;
-    if !name_pattern.contains("{{ bookmark }}") {
-        return None;
-    }
-
-    // Substitute known variables except bookmark.
-    let pattern = name_pattern
-        .replace("{{ repo }}", repo_name)
-        .replace("{{ home }}", "")
-        .replace("{{ default_workspace_path }}", "");
-
+    let pattern = workspace_name_pattern(ctx, template, repo_name)?;
     // Split on {{ bookmark }} to get prefix and suffix.
     let (prefix, suffix) = pattern.split_once("{{ bookmark }}")?;
 
@@ -416,7 +453,7 @@ pub fn known_vars_hint(known_vars: &[&str]) -> String {
     known_vars.join(", ")
 }
 
-/// Run hooks sequentially. Fails on first non-zero exit.
+/// Run hooks sequentially. Stop on the first preparation, launch, or exit failure.
 /// Takes `(ctx, workspace)` rather than a `cwd`, and revalidates before each
 /// invocation.
 ///
@@ -440,19 +477,12 @@ pub fn run_blocking(
     for (name, cmd) in hooks {
         ctx.ensure_workspace(workspace)
             .with_context(|| format!("refusing to run {label}/{name}"))?;
-        let cmd = expand_with(cmd, vars, EscapeMode::Posix);
+        let (cmd, mut command) = prepare_hook(cmd, vars, cwd, ctx.env())
+            .with_context(|| format!("failed to prepare {label}/{name}"))?;
         if !quiet {
             eprintln!("(ji)::hook running {label}/{name}: {cmd}");
         }
         let start = std::time::Instant::now();
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", &cmd])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_hook_env(&mut command, ctx.env(), vars);
         let status = command
             .status()
             .with_context(|| format!("failed to run {label}/{name}"))?;
@@ -686,32 +716,26 @@ pub fn run_background(
                 )
             });
         }
-        let cmd = expand_with(cmd, vars, EscapeMode::Posix);
-        if !quiet {
-            eprintln!("(ji)::hook starting {label}/{name}: {cmd}");
-        }
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", &cmd])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_hook_env(&mut command, ctx.env(), vars);
-        let result = command.spawn();
-        crate::subprocess_log::log_hook(
-            &format!("{label}/{name}"),
-            &cmd,
-            std::time::Duration::ZERO,
-        );
+        let result = prepare_hook(cmd, vars, cwd, ctx.env()).and_then(|(cmd, mut command)| {
+            if !quiet {
+                eprintln!("(ji)::hook starting {label}/{name}: {cmd}");
+            }
+            let result = command.spawn();
+            crate::subprocess_log::log_hook(
+                &format!("{label}/{name}"),
+                &cmd,
+                std::time::Duration::ZERO,
+            );
+            result.map_err(Into::into)
+        });
         if let Err(e) = result {
             if !quiet {
-                eprintln!("(ji)::hook failed to start {label}/{name}: {e}");
+                eprintln!("(ji)::hook failed to start {label}/{name}: {e:#}");
             }
             failures.push(LaunchFailure {
                 label: label.to_string(),
                 name: name.clone(),
-                message: e.to_string(),
+                message: format!("{e:#}"),
             });
         }
     }
@@ -721,6 +745,7 @@ pub fn run_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ji_test_support::TestEnv;
 
     #[test]
     fn valid_template_produces_no_warnings() {
@@ -770,27 +795,31 @@ mod tests {
     /// jj-binary-free) repository shape. `RepoContext::for_test` cannot serve:
     /// it fails every guarded call by construction, so no hook would ever run.
     struct Fixture {
-        _tmp: tempfile::TempDir,
+        _env: TestEnv,
         ctx: crate::workspace_link::RepoContext,
         ws: crate::workspace_link::AssessedWorkspace,
         root: std::path::PathBuf,
     }
 
     fn fixture() -> Fixture {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_root = tmp.path().join("repo");
+        let env = TestEnv::new();
+        let repo_root = env.path().join("repo");
         fs::create_dir_all(repo_root.join(".jj").join("repo")).unwrap();
-        let ws_root = tmp.path().join("ws");
+        let ws_root = env.path().join("ws");
         fs::create_dir_all(ws_root.join(".jj")).unwrap();
         fs::write(ws_root.join(".jj").join("repo"), b"../../repo/.jj/repo").unwrap();
-        let ctx =
-            crate::workspace_link::RepoContext::anchor_between(&repo_root, &repo_root).unwrap();
+        let ctx = RepoContext::anchor_between_with_env(
+            &repo_root,
+            &repo_root,
+            jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+        )
+        .unwrap();
         let ws = ctx
             .assess_workspace("ws", crate::jujutsu::WorkspaceRoot::Resolved(&ws_root))
             .unwrap()
             .expect("the fixture workspace is attached");
         Fixture {
-            _tmp: tmp,
+            _env: env,
             ctx,
             ws,
             root: ws_root,
@@ -816,23 +845,106 @@ mod tests {
     }
 
     #[test]
-    fn an_identity_refusal_stops_every_remaining_background_launch() {
-        // Unlike a per-hook launch failure, an identity refusal stops every
-        // later hook (see `run_background`).
-        //
-        // The accumulate-and-continue path for launch failures is not pinned:
-        // the cwd comes from an assessed handle, which exists, and no portable
-        // fixture makes `sh` unspawnable.
+    fn an_identity_refusal_takes_precedence_over_a_quoting_failure() {
         let f = fixture();
-        let mut hooks = BTreeMap::new();
-        hooks.insert("first".to_string(), "true".to_string());
         detach(&f);
+        let hooks = vars(&[("first", "echo {{ repo }}")]);
+        let v = vars(&[("repo", "bad\0value")]);
+        let err = run_background(&f.ctx, &f.ws, "post-start", &hooks, &v, true).unwrap_err();
+        assert!(crate::workspace_link::is_identity_refusal(&err));
+        assert!(
+            format!("{err:#}").contains("refusing to start post-start/first"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_command_stops_blocking_hooks_but_only_skips_its_own_background_launch() {
+        let mut f = fixture();
+        f.ctx.set_phase_hook(|_| {});
+        let hooks = vars(&[("first", "true\0"), ("second", "true"), ("third", "true\0")]);
+        let err = run_blocking(&f.ctx, &f.ws, "pre-start", &hooks, &vars(&[]), true).unwrap_err();
+        assert!(format!("{err:#}").contains("pre-start/first"), "{err:#}");
+        assert_eq!(f.ctx.proofs_taken(), 1, "only the first hook was attempted");
+
+        let failures =
+            run_background(&f.ctx, &f.ws, "post-start", &hooks, &vars(&[]), true).unwrap();
+        assert_eq!(
+            f.ctx.proofs_taken(),
+            4,
+            "all three background hooks were attempted"
+        );
+        assert_eq!(
+            failures.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["first", "third"]
+        );
+        assert!(
+            failures
+                .iter()
+                .all(|f| f.message.contains("command contains a NUL byte"))
+        );
+    }
+
+    #[test]
+    fn nul_in_a_hook_variable_prevents_both_substitution_and_export() {
+        let f = fixture();
+        let hooks = vars(&[
+            ("expand", "printf %s {{ repo }} > seen"),
+            ("export", "printf %s \"$JI_REPO\" > seen"),
+        ]);
+        let v = vars(&[("repo", "private\0value")]);
+        let err = run_blocking(&f.ctx, &f.ws, "pre-start", &hooks, &v, true).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("pre-start/expand"), "{message}");
+        assert!(message.contains("repo"), "{message}");
+        assert_eq!(
+            err.downcast_ref::<shlex::QuoteError>(),
+            Some(&shlex::QuoteError::Nul)
+        );
+        assert!(!message.contains("private"), "{message}");
+        assert!(!f.root.join("seen").exists());
+
+        // Even the second hook, with no placeholders, exports every variable.
+        let failures = run_background(&f.ctx, &f.ws, "post-start", &hooks, &v, true).unwrap();
+        let [expand, export] = failures.as_slice() else {
+            panic!("expected both launch failures, got {failures:?}");
+        };
+        assert_eq!(expand.name, "expand");
+        assert!(expand.message.contains("repo"), "{expand}");
+        assert_eq!(export.name, "export");
+        assert!(export.message.contains("JI_REPO"), "{export}");
+        for failure in &failures {
+            assert_eq!(failure.label, "post-start");
+            assert!(
+                failure.message.to_ascii_lowercase().contains("nul byte"),
+                "{failure}"
+            );
+            assert!(!failure.message.contains("private"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn an_identity_refusal_stops_background_launches_and_keeps_earlier_failures() {
+        let mut f = fixture();
+        let hooks = vars(&[("first", "true\0"), ("second", "true\0"), ("third", "true")]);
+        let link = f.root.join(".jj/repo");
+        f.ctx.set_phase_hook(move |n| {
+            if n == 1 {
+                fs::write(&link, b"../../gone/.jj/repo").unwrap();
+            }
+        });
 
         let err = run_background(&f.ctx, &f.ws, "post-start", &hooks, &vars(&[]), true)
             .expect_err("a detached workspace must refuse");
+        assert!(crate::workspace_link::is_identity_refusal(&err));
+        assert_eq!(f.ctx.proofs_taken(), 2);
         let rendered = format!("{err:#}");
         assert!(
-            rendered.contains("refusing to start post-start/first"),
+            rendered.contains("could not start post-start/first"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("refusing to start post-start/second"),
             "unexpected error: {rendered}"
         );
         assert!(
@@ -985,110 +1097,119 @@ mod tests {
     }
 
     #[test]
-    fn a_substituted_value_is_not_rescanned_for_placeholders() {
-        // `bookmark` sorts before `workspace_path`, so the old `.replace()` loop
-        // over the BTreeMap expanded this value on a later iteration.
-        let v = vars(&[
-            ("bookmark", "{{ workspace_path }}"),
-            ("workspace_path", "/ws"),
-        ]);
-        for mode in [EscapeMode::Literal, EscapeMode::Posix] {
-            let out = expand_with("{{ bookmark }}", &v, mode);
-            let expected = match mode {
-                EscapeMode::Literal => "{{ workspace_path }}".to_string(),
-                EscapeMode::Posix => "'{{ workspace_path }}'".to_string(),
-            };
-            assert_eq!(out, expected, "value re-expanded in {mode:?} mode");
-        }
-    }
-
-    #[test]
     fn unknown_unclosed_and_respaced_placeholders_are_left_verbatim() {
         let v = vars(&[("bookmark", "feat")]);
         for mode in [EscapeMode::Literal, EscapeMode::Posix] {
             for input in ["{{ nope }}", "{{ oops", "{{bookmark}}"] {
                 assert_eq!(
-                    expand_with(input, &v, mode),
+                    expand_with(input, &v, mode).unwrap(),
                     input,
                     "{input} should survive untouched in {mode:?} mode"
                 );
             }
             // An unknown placeholder must not hide a known one after it.
             assert_eq!(
-                expand_with("{{ nope }} {{ bookmark }}", &v, mode),
-                "{{ nope }} feat"
+                expand_with("{{ nope }} {{ bookmark }}", &v, mode).unwrap(),
+                format!(
+                    "{{{{ nope }}}} {}",
+                    expand_with("{{ bookmark }}", &v, mode).unwrap()
+                )
             );
         }
     }
 
     #[test]
-    fn posix_mode_quotes_a_value_into_one_word() {
-        let v = vars(&[("workspace_path", "/ws/my repo; rm -rf ~")]);
-        let out = expand_with("cd {{ workspace_path }} && ls", &v, EscapeMode::Posix);
-        assert_eq!(out, "cd '/ws/my repo; rm -rf ~' && ls");
+    fn only_shell_expansion_rejects_nul_bytes() {
+        let v = vars(&[("repo", "raw\0value")]);
+        let template = "{{ repo }}";
+        assert_eq!(expand(template, &v), "raw\0value");
+        assert_eq!(
+            expand_with(template, &v, EscapeMode::Literal).unwrap(),
+            "raw\0value"
+        );
+        let err = expand_with(template, &v, EscapeMode::Posix).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<shlex::QuoteError>(),
+            Some(&shlex::QuoteError::Nul)
+        );
+        assert_eq!(expand("raw\0text", &v), "raw\0text");
+        assert!(expand_with("raw\0text", &v, EscapeMode::Posix).is_err());
     }
 
     #[test]
-    fn posix_mode_escapes_an_embedded_single_quote() {
-        let v = vars(&[("bookmark", "it's")]);
-        let out = expand_with("echo {{ bookmark }}", &v, EscapeMode::Posix);
-        // Round-trips through sh as the literal value.
-        let echoed = std::process::Command::new("sh")
-            .args(["-c", &out])
-            .output()
-            .expect("sh should run");
-        assert_eq!(String::from_utf8_lossy(&echoed.stdout).trim(), "it's");
-    }
-
-    #[test]
-    fn posix_mode_survives_shell_metacharacters() {
-        // Each of these would change the parse if substituted raw.
-        for hostile in [
-            "a b", "a;b", "a$(id)b", "a`id`b", "a\"b", "a'b", "a|b", "a\nb", "a>b",
+    fn hook_substitutions_reach_sh_as_one_unchanged_argument() {
+        let f = fixture();
+        // Give an unquoted glob something to match, even on the first run.
+        fs::write(f.root.join("match"), "").unwrap();
+        let hooks = vars(&[(
+            "probe",
+            r#"set -- {{ bookmark }}; [ "$#" -eq 1 ] && printf %s "$1" > seen"#,
+        )]);
+        for value in [
+            "",
+            "feature_42",
+            "a b",
+            "a;b",
+            "a$(printf x)b",
+            "a`printf x`b",
+            "a\"b",
+            "it's",
+            "a|b",
+            "a\nb\n",
+            "a\tb",
+            "a>b",
+            "*",
+            "?[a-z]*",
+            "{one,two}",
+            "a && printf unexpected",
+            "name=value",
+            "#comment",
+            "~",
+            "$HOME",
+            "a\\b",
+            "a'\"$!^\\",
+            "λ\u{a0}猫",
+            "--flag=value",
+            "{{ workspace_path }}",
         ] {
-            let v = vars(&[("bookmark", hostile)]);
-            let cmd = expand_with("printf %s {{ bookmark }}", &v, EscapeMode::Posix);
-            let out = std::process::Command::new("sh")
-                .args(["-c", &cmd])
-                .output()
-                .expect("sh should run");
+            // A second pass over substitutions would expand the last case.
+            let v = vars(&[("bookmark", value), ("workspace_path", "/ws")]);
+            run_blocking(&f.ctx, &f.ws, "pre-start", &hooks, &v, true)
+                .unwrap_or_else(|e| panic!("hook failed for {value:?}: {e:#}"));
             assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                hostile,
-                "value {hostile:?} must reach the command unchanged, as one argument"
+                fs::read(f.root.join("seen")).unwrap(),
+                value.as_bytes(),
+                "{value:?}"
             );
+            assert_eq!(expand("{{ bookmark }}", &v), value);
         }
     }
 
     #[test]
     fn literal_mode_does_not_quote() {
         let v = vars(&[("workspace_path", "/ws/my repo")]);
-        let out = expand_with("{{ workspace_path }}/server.js", &v, EscapeMode::Literal);
+        let out = expand_with("{{ workspace_path }}/server.js", &v, EscapeMode::Literal).unwrap();
         assert_eq!(out, "/ws/my repo/server.js");
         // `expand` is the literal form, for file templates and workspace-path.
         assert_eq!(expand("{{ workspace_path }}/server.js", &v), out);
     }
 
     #[test]
-    fn hooks_receive_ji_environment_variables() {
+    fn hook_words_compose_with_literal_text_and_match_the_environment() {
         let f = fixture();
-        let dir = &f.root;
-        let v = vars(&[("workspace_path", "/ws/my repo"), ("bookmark", "feat/x")]);
-        let mut hooks = BTreeMap::new();
-        // Writes what the hook actually saw, so the assertion is on the child's
-        // environment rather than on our own.
-        hooks.insert(
-            "probe".to_string(),
-            format!(
-                "printf '%s\\n%s\\n' \"$JI_WORKSPACE_PATH\" \"$JI_BOOKMARK\" > {}/seen",
-                dir.display()
-            ),
-        );
+        let v = vars(&[("workspace_path", "/ws/my repo"), ("bookmark", "it's $x")]);
+        let hooks = vars(&[(
+            "probe",
+            r#"set -- {{ workspace_path }}/app --name={{ bookmark }} {{ bookmark }}
+               [ "$#" -eq 3 ] && [ "$1" = "$JI_WORKSPACE_PATH/app" ] &&
+               [ "$2" = "--name=$JI_BOOKMARK" ] && [ "$3" = "$JI_BOOKMARK" ] &&
+               printf '%s\n%s\n' "$JI_WORKSPACE_PATH" "$JI_BOOKMARK" > seen"#,
+        )]);
 
         run_blocking(&f.ctx, &f.ws, "pre-start", &hooks, &v, true).expect("hook should run");
 
-        let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
-        assert_eq!(seen, "/ws/my repo\nfeat/x\n");
+        let seen = fs::read_to_string(f.root.join("seen")).unwrap();
+        assert_eq!(seen, "/ws/my repo\nit's $x\n");
     }
 
     #[test]

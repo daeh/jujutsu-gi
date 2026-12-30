@@ -60,6 +60,7 @@ fn race_dialog(kind: &str, app: &App, obs: &Path) -> Mode {
         "obs".into(),
         obs.to_path_buf(),
         vec![],
+        vec![],
         if kind == "transfer" {
             DialogIntent::Transfer
         } else {

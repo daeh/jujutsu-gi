@@ -478,6 +478,7 @@ fn create(
         hooks: &hooks,
         quiet: false,
         source_expect: None,
+        contained_in: None,
     })
 }
 
@@ -567,6 +568,29 @@ fn ji_new_in_a_colocated_repo_creates_a_git_worktree() {
     let repo = TestRepo::colocated();
     assert!(has_gitlink(&new_child(&repo)));
     assert_eq!(worktrees(&repo).len(), 1);
+}
+
+/// ji runs Git itself for one read; the log names the program that ran.
+#[test]
+fn the_subprocess_log_names_git_and_jj_calls_apart() {
+    let repo = TestRepo::colocated();
+    let log = repo.tmp().join("calls.log");
+    let out = repo
+        .ji()
+        .env("JI_LOG", &log)
+        .args(["new", "feat", "--path"])
+        .arg(repo.tmp().join("feat"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("ms  git for-each-ref\n"), "{log}");
+    assert!(!log.contains("jj git for-each-ref"), "{log}");
+    assert!(log.contains("ms  jj git root\n"), "{log}");
 }
 
 #[test]
@@ -710,10 +734,8 @@ fn a_secondary_aliasing_the_primary_is_never_forgotten() {
     std::os::unix::fs::symlink(repo.root(), &dest).unwrap();
     let (ok, text) = close(&repo, false);
     assert!(!ok, "{text}");
-    assert!(
-        text.contains("anchored primary") || text.contains("backend's own Git directory"),
-        "{text}"
-    );
+    assert!(text.contains("it is workspace default, not feat"), "{text}");
+    assert!(!text.contains("jj workspace forget"), "{text}");
     assert_eq!(fs::read(repo.root().join(".git")).unwrap(), primary_gitlink);
     assert_eq!(worktrees(&repo), before);
 }

@@ -9,7 +9,7 @@ the macOS pasteboard for copying) and is not tested elsewhere.
 
 - **[jj](https://docs.jj-vcs.dev/latest/) v0.48.0 or later** on `PATH`. Verify with `jj --version`.
 - **Git 2.42 or later** (jj's minimum). Verify with `git --version`.
-- **Rust 1.99 or later** (edition 2024). The repository's `rust-toolchain.toml` selects the stable
+- **Rust 1.101 or later** (edition 2024). The repository's `rust-toolchain.toml` selects the stable
   channel with `clippy` and `rustfmt`; `rustup` installs it automatically on first build.
 - **[Task](https://taskfile.dev)** (recommended). Every build and maintenance command in this
   project is a Task target.

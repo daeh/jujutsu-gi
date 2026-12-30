@@ -36,8 +36,8 @@ New to `ji`, or wondering what those empty `(ji::step-forward)` revisions in you
 ## A handrail for learning jj
 
 Every `ji` operation comes down to a short sequence of jj commands.
-Before you confirm anything, the TUI close/transfer dialog sketches the commands it is about to run,
-and `c` copies them to the clipboard.
+The TUI close/transfer dialog sketches the commands it is about to run when space allows.
+Press `c` to copy them to the clipboard, even when the preview is hidden.
 If you are still building intuition for jj's primitives,
 watching what fast-forward, merge, rebase, and squash look like against real repository state
 is a useful way to get it.
@@ -128,7 +128,7 @@ and `q` to quit.
 ji                               # launch the TUI
 ji switch <TARGET>               # switch to a workspace (by name, bookmark, or change ID prefix)
 ji new <BOOKMARK>                # create a workspace and a bookmark of that name
-ji close [TARGET]                # integrate a workspace into a target, then forget it
+ji close [TARGET]                # forget the source workspace, then integrate its work into the target
 ji transfer [TARGET]             # move work between workspaces (both stay open)
 ji sync [TARGET]                 # converge two workspaces
 ji ls                            # list workspaces (alias: ji list)
@@ -144,7 +144,7 @@ Full flag reference and behavior: [`docs/cli.md`](docs/cli.md).
 
 ```console
 ji new <BOOKMARK> [--revision <REVISION>] [--path <PATH>] [--message <MESSAGE>]
-                  [--create-if-necessary]
+                  [--nested] [--create-if-necessary]
 
 ji close [TARGET] [--source <SOURCE>] [--delete-files]
                   [--method {adaptive, merge, squash, fast-forward, detach, abandon}]
@@ -156,6 +156,9 @@ ji transfer [TARGET] [--source <SOURCE>]
 ji sync [TARGET] [--source <SOURCE>]
 ```
 
+[`ji new --nested`](docs/concepts.md#nested-workspaces) creates the workspace under
+`.ji/workspaces/` in the current workspace and prints its path without switching directories.
+
 `--revision` takes a jj revset that must resolve to a single revision;
 it selects the parent of the new workspace's working-copy commit rather than being reused as it
 (see [docs/concepts.md](docs/concepts.md#creating-a-workspace)).
@@ -166,8 +169,8 @@ fast-forward if one side is behind, merge if both moved.
 
 `ji close` needs a target for the non-disposal methods
 (`adaptive`, `merge`, `squash`, `fast-forward`):
-pass a positional `TARGET`, or use `--source`
-(which closes that source into the `default` workspace).
+pass a positional `TARGET` with or without `--source`.
+With `--source`, omitting `TARGET` selects the `default` workspace.
 A bare `ji close` errors.
 The disposal methods `detach` and `abandon` do not require a target.
 A target you pass is still resolved, so an unknown name errors, but it is otherwise unused.

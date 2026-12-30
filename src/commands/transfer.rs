@@ -49,6 +49,17 @@ pub fn transfer_with_info(
     params: &TransferParams<'_>,
     info: &SyncModeInfo,
 ) -> Result<CloseTransferResult> {
+    transfer_with_undo(params, info, &mut None)
+}
+
+/// Return the recovery point alongside the result, even on partial failure.
+/// A refusal before the first change has no undo entry.
+pub(crate) fn transfer_with_undo(
+    params: &TransferParams<'_>,
+    info: &SyncModeInfo,
+    undo_start: &mut Option<jujutsu::OpHeadId>,
+) -> Result<CloseTransferResult> {
+    *undo_start = None;
     let ctx = params.ctx;
 
     // Resolve adaptive to concrete operation.
@@ -94,7 +105,7 @@ pub fn transfer_with_info(
     )?;
 
     // Execution-time freshness + protection (all workspaces, fail-loud):
-    // broad descendant-first snapshot + snapshot-only revalidation.
+    // broad descendant-first snapshot + op-history revalidation.
     let fresh = super::prepare_execution_freshness(
         params.ctx,
         &validated,
@@ -186,7 +197,7 @@ pub fn transfer_with_info(
                         ctx,
                         tgt,
                         src.name(),
-                        &src.info.effective_head,
+                        src.info,
                         params.author,
                         &fresh.recovery,
                     )?
@@ -216,7 +227,7 @@ pub fn transfer_with_info(
                         ctx,
                         src,
                         tgt.name(),
-                        &tgt.info.effective_head,
+                        tgt.info,
                         params.author,
                         &fresh.recovery,
                     )?
@@ -258,7 +269,7 @@ pub fn transfer_with_info(
                     ctx,
                     src,
                     tgt,
-                    &validated.lca,
+                    plan.squash_range()?,
                     params.author,
                     &fresh.recovery,
                 )?;
@@ -336,5 +347,6 @@ pub fn transfer_with_info(
     })();
     let mut advisories = advisories;
     advisories.extend(late_advisories.into_inner());
+    *undo_start = fresh.recovery.undo_start();
     super::attach_git_export(ctx, super::attach_advisories(outcome, advisories))
 }

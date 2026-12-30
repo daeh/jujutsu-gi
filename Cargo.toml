@@ -9,15 +9,16 @@ resolver = "3"
 # `[lints]` would mean losing `unsafe_code = "forbid"`.
 [workspace.package]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
+license = "MIT"
 
 [package]
 name = "ji"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Jujutsu workspace manager TUI"
-license = "MIT"
 readme = "README.md"
 repository = "https://github.com/daeh/jujutsu-gi"
 categories = ["development-tools"]
@@ -46,19 +47,27 @@ anyhow = "1.0"
 clap = { version = "4.6", features = ["derive", "unstable-ext"] }
 clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
 crossterm = "0.29"
-humantime = "2"
 libproc = "0.15"
-ratatui = "0.30"
+ratatui = {
+  version = "0.30",
+  default-features = false,
+  features = [
+    "crossterm",
+    "layout-cache",
+    "underline-color",
+  ]
+}
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
+shlex = "2.0"
+time = "0.3.55"
 toml = "1.2"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Safe-Rust route to list/get/setxattr under `unsafe_code = "forbid"`; its sole
 # dependency (rustix) is already in the build graph.
 xattr = "1"
-shell-escape = "0.1"
 # Safe-Rust syscalls std does not expose, under `unsafe_code = "forbid"`:
 # `getuid` for the hook-approval store, `openat`/`fstat`/`fgetxattr` for
 # identity proofs and Finder metadata, process-group signals. Already in the

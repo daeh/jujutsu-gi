@@ -6,91 +6,12 @@
 //! Every run is non-interactive (no TTY on stdin), which is itself one of the
 //! cases under test.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
 
 mod common;
 
-use common::TestRepo as BaseRepo;
-
-/// The approvals fixture: a repository plus a private approvals store, so a
-/// test never touches the developer's real one.
-struct TestRepo {
-    base: BaseRepo,
-    store: PathBuf,
-}
-
-impl TestRepo {
-    /// A jj repo with one commit, plus a private approvals store.
-    fn new() -> Self {
-        let base = BaseRepo::with_layout(common::LAYOUT_FLAT);
-        std::fs::write(base.root().join("base.txt"), "base").unwrap();
-        base.jj(&["describe", "-m", "base revision"]);
-        let store = base.tmp().join("approvals").join("approvals.toml");
-        Self { base, store }
-    }
-
-    fn root(&self) -> &Path {
-        self.base.root()
-    }
-
-    /// Write `.config/ji.toml` with one `[pre-start]` hook.
-    fn with_hook(&self, command: &str) -> &Self {
-        let config_dir = self.root().join(".config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("ji.toml"),
-            format!("[pre-start]\nmark = {command:?}\n"),
-        )
-        .unwrap();
-        self
-    }
-
-    /// Run `ji` in the repository, with the private store and no TTY.
-    ///
-    /// `JI_APPROVALS_PATH` is a permitted per-test overlay on the hermetic
-    /// recipe; everything else the binary sees comes from the fixture.
-    fn ji(&self, args: &[&str]) -> Output {
-        self.base
-            .ji()
-            .args(args)
-            .env("JI_APPROVALS_PATH", &self.store)
-            .env_remove("JI_DIRECTIVE_FILE")
-            .output()
-            .expect("run ji")
-    }
-
-    fn workspace_names(&self) -> Vec<String> {
-        self.base
-            .jj(&[
-                "--ignore-working-copy",
-                "workspace",
-                "list",
-                "--template",
-                r#"name ++ "\n""#,
-            ])
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-
-    fn op_head(&self) -> String {
-        self.base.jj(&[
-            "--ignore-working-copy",
-            "op",
-            "log",
-            "--no-graph",
-            "-n",
-            "1",
-            "--template",
-            "id",
-        ])
-    }
-
-    fn marker(&self) -> PathBuf {
-        self.base.tmp().join("hook-ran")
-    }
-}
+use common::HookRepo as TestRepo;
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
@@ -221,9 +142,7 @@ exit 23"#,
         "the hook must replace the registration's change id"
     );
     assert!(
-        err.contains(
-            "registration: FAILED: could not tell whether workspace 'repo.feat' is registered:"
-        ),
+        err.contains("registration: FAILED: workspace 'repo.feat' is still registered at "),
         "the residue report must explain why the registration was retained: {err}"
     );
     assert!(err.contains("bookmark: deleted 'feat'"), "{err}");

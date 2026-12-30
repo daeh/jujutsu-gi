@@ -45,6 +45,8 @@ pub struct SyncModeInfo {
     pub tgt_effective_head: String,
     pub src_actual_head: String,
     pub tgt_actual_head: String,
+    pub src_actual_commit: String,
+    pub tgt_actual_commit: String,
     pub src_trivial_id: Option<String>,
     pub tgt_trivial_id: Option<String>,
     pub src_trivial_ids: Vec<String>,
@@ -64,6 +66,7 @@ impl SyncModeInfo {
         WorkspaceHeadInfo {
             effective_head: self.src_effective_head.clone(),
             actual_head: self.src_actual_head.clone(),
+            actual_commit: self.src_actual_commit.clone(),
             trivial_id: self.src_trivial_id.clone(),
             trivial_ids: self.src_trivial_ids.clone(),
         }
@@ -74,6 +77,7 @@ impl SyncModeInfo {
         WorkspaceHeadInfo {
             effective_head: self.tgt_effective_head.clone(),
             actual_head: self.tgt_actual_head.clone(),
+            actual_commit: self.tgt_actual_commit.clone(),
             trivial_id: self.tgt_trivial_id.clone(),
             trivial_ids: self.tgt_trivial_ids.clone(),
         }
@@ -298,6 +302,8 @@ pub fn format_warnings(warnings: &[String]) -> String {
 /// Result of create execution.
 #[derive(Debug)]
 pub struct CreateResult {
+    /// Operation immediately before the step forward or workspace add.
+    pub undo_start: Option<crate::jujutsu::OpHeadId>,
     pub workspace_name: String,
     pub workspace_path: PathBuf,
     /// The destination as it was assessed immediately after `jj workspace add`.

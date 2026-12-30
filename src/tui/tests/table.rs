@@ -90,6 +90,7 @@ fn removal_seed(app: &App) -> Mode {
     let dir = app.ctx.root().join(".ji").join("scratch");
     std::fs::create_dir_all(&dir).unwrap();
     Mode::ConfirmRemoveFiles(RemovePrompt {
+        name: "scratch".into(),
         dir: workspace_link::RetainedDir::capture(&dir).unwrap(),
         closes_current: false,
     })

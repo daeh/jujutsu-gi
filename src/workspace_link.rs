@@ -97,7 +97,8 @@ impl DirIdentity {
         }
     }
 
-    /// Diagnostics only. Never call this to decide identity.
+    /// The canonical path at capture. For messages and for building paths below
+    /// it. Never call this to decide identity.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -146,6 +147,8 @@ pub enum DirRecheck {
 pub struct RetainedDir {
     operational_path: PathBuf,
     identity: DirIdentity,
+    // A close retains the workspace marker as well as the outer directory.
+    workspace_admin: Option<DirIdentity>,
 }
 
 impl RetainedDir {
@@ -155,6 +158,7 @@ impl RetainedDir {
         Ok(Self {
             operational_path: operational_path.to_path_buf(),
             identity: DirIdentity::of(operational_path)?,
+            workspace_admin: None,
         })
     }
 
@@ -168,7 +172,13 @@ impl RetainedDir {
         Self {
             operational_path,
             identity,
+            workspace_admin: None,
         }
+    }
+
+    pub(crate) fn with_workspace_admin(mut self) -> Result<Self> {
+        self.workspace_admin = Some(DirIdentity::of(&self.operational_path.join(".jj"))?);
+        Ok(self)
     }
 
     pub fn operational_path(&self) -> &Path {
@@ -245,33 +255,60 @@ pub enum GuardedRemoval {
     Refused(String),
 }
 
-/// `remove_dir_all` a retained directory, rechecking immediately before.
+/// Return `Ok(())` if the path still identifies the directory selected for
+/// deletion. Otherwise, return the reason to skip deletion.
 ///
-/// Workspace deletion follows a successful forget, while the directory and
-/// colocated gitlink were intact so jj could unlink and prune the Git worktree.
+/// A missing directory means there's nothing left to remove. Refuse deletion
+/// if the directory was replaced, if we can't verify a retained `.jj` directory,
+/// or if an I/O error prevents the check.
 ///
-/// Every deferred recursive delete in ji goes through this: close's pending
-/// workspace-file removal on both surfaces, and the creation unwind's
-/// destination cleanup. Deciding to delete and deleting can be separated by a
-/// user confirmation and a redraw, and `remove_dir_all` cannot be undone, so
-/// the interval gets its own check.
-///
-/// `Missing` is reported rather than refused: nothing is there to delete, which
-/// is a legitimate outcome and not the same as finding a stranger's directory.
-/// `Replaced` and any I/O error refuse, because the pathname is then known to
-/// lead somewhere other than the directory that was decided on.
-pub fn remove_retained_dir(retained: &RetainedDir) -> GuardedRemoval {
-    let path = retained.operational_path();
+/// The last path component can't be a symlink because `remove_dir_all` would
+/// remove only the link. Symlinks higher up the path are fine.
+pub(crate) fn removal_verdict(retained: &RetainedDir) -> Result<(), GuardedRemoval> {
     match retained.recheck() {
-        Ok(DirRecheck::Same) => match fs::remove_dir_all(path) {
-            Ok(()) => GuardedRemoval::Removed,
-            Err(e) => GuardedRemoval::Refused(format!("{e}")),
+        Ok(DirRecheck::Same) => match fs::symlink_metadata(retained.operational_path()) {
+            Ok(metadata) if metadata.is_symlink() => Err(GuardedRemoval::Refused(format!(
+                "it is a symlink, and the files were kept at {}",
+                render_path(retained.identity.path())
+            ))),
+            Ok(_)
+                if let Some(admin) = &retained.workspace_admin
+                    && !DirIdentity::of(&retained.operational_path.join(".jj"))
+                        .is_ok_and(|now| now.same_object(admin)) =>
+            {
+                Err(GuardedRemoval::Refused(
+                    "could not verify the original .jj directory, so the files were kept".into(),
+                ))
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(GuardedRemoval::Refused(format!("{e}"))),
         },
-        Ok(DirRecheck::Missing) => GuardedRemoval::NothingToRemove,
-        Ok(DirRecheck::Replaced) => GuardedRemoval::Refused(
+        Ok(DirRecheck::Missing) => Err(GuardedRemoval::NothingToRemove),
+        Ok(DirRecheck::Replaced) => Err(GuardedRemoval::Refused(
             "it was replaced between the check and the deletion".to_string(),
-        ),
-        Err(e) => GuardedRemoval::Refused(format!("{e:#}")),
+        )),
+        Err(e) => Err(GuardedRemoval::Refused(format!("{e:#}"))),
+    }
+}
+
+/// Recheck the retained directory immediately before `remove_dir_all`.
+///
+/// Forget the workspace while the directory and colocated gitlink are still
+/// intact so jj can unlink and prune the Git worktree before deletion.
+///
+/// Every deferred recursive delete in ji goes through this, by way of
+/// [`crate::commands::removal::remove_workspace_files`], which first looks for
+/// other workspaces in the directory: close's pending workspace-file removal on
+/// both surfaces, and the creation unwind's destination cleanup. Deciding to
+/// delete and deleting can be separated by a user confirmation and a redraw,
+/// and `remove_dir_all` cannot be undone, so the interval gets its own check.
+pub fn remove_retained_dir(retained: &RetainedDir) -> GuardedRemoval {
+    if let Err(verdict) = removal_verdict(retained) {
+        return verdict;
+    }
+    match fs::remove_dir_all(retained.operational_path()) {
+        Ok(()) => GuardedRemoval::Removed,
+        Err(e) => GuardedRemoval::Refused(format!("{e}")),
     }
 }
 
@@ -426,8 +463,22 @@ impl fmt::Display for WorkspaceIssue {
     }
 }
 
+/// Only offer a command when its argument can be copied literally.
+/// The close preview also delimits plain names with quotes.
+pub(crate) fn forget_command(name: &str, quote_plain: bool) -> Option<String> {
+    let mut word = jujutsu::shell_quote_name(name)?;
+    if quote_plain && word == name {
+        word = format!("'{name}'");
+    }
+    let end_options = if name.starts_with('-') { "-- " } else { "" };
+    Some(format!("jj workspace forget {end_options}{word}"))
+}
+
 /// The repair for one issue. Per variant because the right action differs, and
 /// for `DifferentRepoDir` the obvious action is the wrong one.
+///
+/// Every caller shows it right after the issue's own text, so it adds to the
+/// diagnosis instead of restating it.
 ///
 /// The protection phase's advisory, the involved-workspace error, the TUI's
 /// selected-row guidance and the switch warning all read from here.
@@ -440,10 +491,10 @@ impl fmt::Display for WorkspaceIssue {
 /// positive proof of absence, so restoring it is appropriate. An unresolvable
 /// root may still be present, so first check its path and readability.
 pub fn repair_advice(name: &str, issue: &WorkspaceIssue) -> String {
-    let forget = format!(
-        "`jj workspace forget {}` drops the registration in this repository.",
-        render_line(name)
-    );
+    let forget = match forget_command(name, false) {
+        Some(command) => format!("`{command}` drops the registration in this repository."),
+        None => "forget this workspace to drop its registration in this repository.".to_string(),
+    };
     match issue {
         WorkspaceIssue::MissingRoot { .. } => format!("Restore the directory, or {forget}"),
         WorkspaceIssue::RootUnavailable { root: None, .. } => {
@@ -454,9 +505,8 @@ pub fn repair_advice(name: &str, issue: &WorkspaceIssue) -> String {
              problem may prevent resolution), restore it, or {forget}"
         ),
         WorkspaceIssue::Unlinked(LinkBreak::DanglingPointer { .. }) => format!(
-            "The pointer names a path that no longer exists — typically after the repository \
-             directory was renamed or moved. Correct it, then run `jj workspace update-stale` \
-             there; alternatively {forget}"
+            "This usually means the repository directory was renamed or moved. Correct the \
+             pointer, then run `jj workspace update-stale` there; alternatively {forget}"
         ),
         WorkspaceIssue::Unlinked(LinkBreak::MissingRepoEntry { .. }) => format!(
             "Its `.jj` directory survived but the repository pointer inside it is gone. Recreate \
@@ -553,10 +603,7 @@ impl AssessedWorkspace {
     /// A fresh `capture` could retain a directory swapped in after the
     /// assessment; this carries the assessed identity across unchanged.
     pub fn retained(&self) -> RetainedDir {
-        RetainedDir {
-            operational_path: self.root.clone(),
-            identity: self.identity.clone(),
-        }
+        RetainedDir::from_parts(self.root.clone(), self.identity.clone())
     }
 }
 
@@ -599,6 +646,9 @@ pub struct RepoContext {
     /// 0-based index of that proof. See [`Self::set_phase_hook`].
     #[cfg(test)]
     phase_hook: Option<PhaseHook>,
+    /// Let the worker's caller know it encountered a held repository lock.
+    #[cfg(test)]
+    pub(crate) repo_wait: std::sync::Arc<std::sync::OnceLock<std::sync::mpsc::Sender<()>>>,
 }
 
 /// Registered roots sorted by what one identity read established.
@@ -937,6 +987,8 @@ impl RepoContext {
             iwc_mutation_dispatched: std::sync::Arc::default(),
             #[cfg(test)]
             phase_hook: None,
+            #[cfg(test)]
+            repo_wait: std::sync::Arc::default(),
         })
     }
 
@@ -967,6 +1019,12 @@ impl RepoContext {
     pub fn repo_dir(&self) -> Result<&Path> {
         self.ensure_current()?;
         Ok(self.repo_dir.path())
+    }
+
+    /// Whether `dir` is this repository's directory (`<default>/.jj/repo`), as
+    /// retained when it was anchored.
+    pub(crate) fn is_repo_dir(&self, dir: &DirIdentity) -> bool {
+        dir.same_object(&self.repo_dir)
     }
 
     /// Classify a workspace root against this repository.
@@ -1203,6 +1261,7 @@ impl RepoContext {
             iwc_mutation_dispatched: std::sync::Arc::default(),
             #[cfg(test)]
             phase_hook: None,
+            repo_wait: std::sync::Arc::default(),
         }
     }
 
@@ -1339,41 +1398,44 @@ impl RepoContext {
         })
     }
 
+    /// Open the retained repository directory, for the lock taken on it.
+    pub fn open_repo_dir(&self) -> Result<std::os::fd::OwnedFd> {
+        let path = self.repo_dir()?;
+        open_retained(path, &self.repo_dir, "the repository directory")
+    }
+
     /// Open the assessed root and verify the descriptor's identity before use.
     /// Relative reads remain bound to this directory even if its path is replaced.
     pub fn open_workspace_root(
         &self,
         workspace: &AssessedWorkspace,
     ) -> Result<std::os::fd::OwnedFd> {
-        use rustix::fs::{Mode, OFlags, fstat, open};
-
         self.ensure_workspace(workspace)?;
-        let refuse = |error| {
-            IdentityRefusal::message(format!(
-                "refusing to open workspace {} at {}: {error}",
-                render_line(&workspace.name),
-                render_path(&workspace.root),
-            ))
-        };
-        let fd = open(
+        open_retained(
             &workspace.root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
+            &workspace.identity,
+            &format!(
+                "the workspace {} that was assessed",
+                render_line(&workspace.name)
+            ),
         )
-        .map_err(refuse)?;
-        let stat = fstat(&fd).map_err(refuse)?;
-        let opened = DirIdentity {
-            path: workspace.root.clone(),
-            dev: stat.st_dev as u64,
-            ino: stat.st_ino,
-        };
-        if !opened.same_object(&workspace.identity) {
-            return Err(IdentityRefusal::message(format!(
-                "the opened directory at {} is no longer the workspace {} that was assessed; it was replaced",
-                render_path(&workspace.root), render_line(&workspace.name),
-            )).into());
-        }
-        Ok(fd)
+    }
+
+    /// [`Self::open_workspace_root`] for the anchored root.
+    pub fn open_root(&self) -> Result<std::os::fd::OwnedFd> {
+        self.ensure_current()?;
+        open_retained(&self.root, &self.root_identity, "the repository root")
+    }
+
+    /// [`Self::open_workspace_root`] for the workspace this operation was
+    /// anchored from.
+    pub fn open_current_workspace(&self) -> Result<std::os::fd::OwnedFd> {
+        self.ensure_current_workspace()?;
+        open_retained(
+            &self.current_root,
+            &self.current_identity,
+            "the current workspace",
+        )
     }
 
     /// Revalidate a retained workspace handle immediately before use.
@@ -1402,6 +1464,47 @@ impl RepoContext {
             .into()),
         }
     }
+}
+
+/// Open `path` and verify that the descriptor is the directory `retained`
+/// describes. The caller proves the pathname first; this catches a replacement
+/// between that proof and the open. `what` names the directory in a refusal.
+///
+/// A path that leads nowhere, or to another directory, is an identity refusal.
+/// Any other failure, such as a missing permission or too many open files, says
+/// nothing about identity and stays an ordinary error.
+fn open_retained(path: &Path, retained: &DirIdentity, what: &str) -> Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+    use rustix::io::Errno;
+
+    let failed = || format!("failed to open the directory at {}", render_path(path));
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| match error {
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP => IdentityRefusal::message(format!(
+            "refusing to open the directory at {} as {what}: {error}",
+            render_path(path),
+        ))
+        .into(),
+        error => anyhow::Error::new(error).context(failed()),
+    })?;
+    let stat = fstat(&fd).with_context(failed)?;
+    let opened = DirIdentity {
+        path: path.to_path_buf(),
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino,
+    };
+    if !opened.same_object(retained) {
+        return Err(IdentityRefusal::message(format!(
+            "the opened directory at {} is no longer {what}; it was replaced",
+            render_path(path),
+        ))
+        .into());
+    }
+    Ok(fd)
 }
 
 /// A failed identity proof, including I/O that leaves attachment indeterminate.
@@ -1502,6 +1605,27 @@ pub fn common_git_dir(git_dir: &Path) -> Result<PathBuf> {
     Ok(DirIdentity::of(&common)?.path().to_path_buf())
 }
 
+/// jj opens Git through this entry, even if the entry is a file or symlink
+/// and the actual Git directory is elsewhere. Resolve only its parent.
+/// The stored path is raw bytes relative to the store, with no line ending
+/// (jj 0.48.0, `git-backend/src/git_backend.rs:315-320,333-342`).
+pub(crate) fn git_target_parent(repo: &Path) -> Result<DirIdentity> {
+    let store = repo.join("store");
+    let path = store.join("git_target");
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", render_path(&path)))?;
+    anyhow::ensure!(
+        !bytes.is_empty() && !bytes.contains(&0),
+        "invalid Git target in {}",
+        render_path(&path)
+    );
+    let target = store.join(std::ffi::OsStr::from_bytes(&bytes));
+    DirIdentity::of(
+        target
+            .parent()
+            .context("Git target has no parent directory")?,
+    )
+}
+
 fn regular_gitlink(root: &Path) -> Result<bool> {
     match fs::metadata(root.join(".git")) {
         Ok(metadata) => Ok(metadata.is_file()),
@@ -1553,10 +1677,13 @@ pub fn gitlink_ownership(root: &Path, common_dir: &Path) -> Result<GitlinkOwners
 
 /// Wrap every incomplete ownership proof as a pre-dispatch identity refusal.
 pub(crate) fn forget_refusal(name: &str, reason: impl fmt::Display) -> anyhow::Error {
+    let action = match forget_command(name, false) {
+        Some(command) => format!("run `{command}`"),
+        None => "forget this workspace".to_string(),
+    };
     IdentityRefusal::message(format!(
-        "refused to forget {}: {reason}. If the directory is this repository's, run \
-         `jj workspace forget {}` yourself; if it is another repository's, move it away first",
-        render_line(name),
+        "refused to forget {}: {reason}. If the directory is this repository's, {action} \
+         yourself; if it is another repository's, move it away first",
         render_line(name)
     ))
     .into()
@@ -1564,10 +1691,12 @@ pub(crate) fn forget_refusal(name: &str, reason: impl fmt::Display) -> anyhow::E
 
 /// Prove the root jj will act on safe to forget, even when its jj attachment is broken.
 pub fn ensure_forget_safe(ctx: &RepoContext, name: &str, root: ForgetRoot<'_>) -> Result<()> {
-    let proof = || -> Result<()> {
+    // Forget unlinks a worktree's .git file. When it names the backend
+    // itself, even a manual forget can make the whole repository unusable.
+    let protected_root = || -> Result<Option<&'static str>> {
         let root = match root {
             ForgetRoot::Resolved(root) => root,
-            ForgetRoot::NotRecorded => return Ok(()),
+            ForgetRoot::NotRecorded => return Ok(None),
             // Rendering can fail for a stored path that forget still uses directly
             // (jj 0.48.0, `docs/templates.md:465-467`)
             // (jj 0.48.0, `cli/src/commands/workspace/forget.rs:79-90`).
@@ -1578,32 +1707,41 @@ pub fn ensure_forget_safe(ctx: &RepoContext, name: &str, root: ForgetRoot<'_>) -
         };
         // jj omits every root it cannot canonicalize, including inaccessible ones.
         let Ok(root) = fs::canonicalize(root) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(identity) = DirIdentity::of_existing(&root)? else {
-            return Ok(());
+            return Ok(None);
         };
-        anyhow::ensure!(
-            !identity.same_object(&ctx.root_identity),
-            "the recorded root is the anchored primary workspace"
-        );
+        if identity.same_object(&ctx.root_identity) {
+            return Ok(Some("the recorded root is the anchored primary workspace"));
+        }
         if !regular_gitlink(&root)? {
-            return Ok(());
+            return Ok(None);
         }
         let backend = jujutsu::git_dir(ctx)?;
         let common = common_git_dir(&backend)?;
-        match gitlink_ownership(&root, &common)? {
-            GitlinkOwnership::Ours => {}
-            GitlinkOwnership::NotOurs(reason) => anyhow::bail!("{reason}"),
-            GitlinkOwnership::NothingToUnlink => return Ok(()),
+        let ownership = gitlink_ownership(&root, &common)?;
+        if matches!(ownership, GitlinkOwnership::NothingToUnlink) {
+            return Ok(None);
         }
-        anyhow::ensure!(
-            !gitlink_target(&root)?.same_object(&DirIdentity::of(&backend)?),
-            "the gitlink names the backend's own Git directory"
-        );
-        Ok(())
+        // A .git file can name the backend directly, even outside worktrees/.
+        if gitlink_target(&root)?.same_object(&DirIdentity::of(&backend)?) {
+            return Ok(Some("the gitlink names the backend's own Git directory"));
+        }
+        if let GitlinkOwnership::NotOurs(reason) = ownership {
+            anyhow::bail!("{reason}");
+        }
+        Ok(None)
     };
-    proof().map_err(|e| forget_refusal(name, format!("{e:#}")))
+    if let Some(reason) = protected_root().map_err(|e| forget_refusal(name, format!("{e:#}")))? {
+        return Err(IdentityRefusal::message(format!(
+            "refused to forget {}: {reason}. \
+             This repository is opened through this directory, so ji cannot close it",
+            render_line(name)
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Keep the leaf ji created as the identity throughout creation.
@@ -1616,6 +1754,25 @@ pub(crate) fn ensure_creation_destination(destination: &RetainedDir) -> Result<(
         ))
         .into()),
     }
+}
+
+/// A retry of workspace add must find the original empty directory. Also
+/// require the original location: a symlink to a moved leaf would preserve
+/// its identity but could put a nested workspace outside its parent.
+pub(crate) fn creation_destination_still_empty(destination: &RetainedDir) -> bool {
+    let path = destination.operational_path();
+    let retained = &destination.identity;
+    if !fs::canonicalize(path).is_ok_and(|current| current == retained.path()) {
+        return false;
+    }
+    let Ok(fd) = open_retained(path, retained, "the workspace destination") else {
+        return false;
+    };
+    rustix::fs::Dir::read_from(&fd).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|item| matches!(item.file_name().to_bytes(), b"." | b".."))
+        })
+    })
 }
 
 /// Whether `err` was caused by an [`IdentityRefusal`] anywhere in its chain.
@@ -2738,6 +2895,37 @@ mod tests {
         assert_eq!(stat.st_ino, ws.identity.ino);
     }
 
+    /// Only a failure that says the path no longer names that directory is about
+    /// identity. A process out of descriptors has learned nothing about it.
+    #[test]
+    fn only_a_changed_path_makes_a_failed_root_open_an_identity_refusal() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("dir");
+        let other = tmp.path().join("other");
+        let file = tmp.path().join("file");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(&file, "").unwrap();
+        let retained = DirIdentity::of(&dir).unwrap();
+        open_retained(&dir, &retained, "the root").unwrap();
+
+        for changed in [&other, &file, &tmp.path().join("absent")] {
+            let error = open_retained(changed, &retained, "the root").unwrap_err();
+            assert!(is_identity_refusal(&error), "{error:#}");
+        }
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o311)).unwrap();
+        let unreadable = open_retained(&dir, &retained, "the root");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = unreadable.unwrap_err();
+        assert!(!is_identity_refusal(&error), "{error:#}");
+        assert!(
+            format!("{error:#}").contains(dir.to_str().unwrap()),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn a_workspace_root_replaced_after_assessment_is_refused() {
         let repo = JjRepo::new();
@@ -2950,6 +3138,40 @@ mod tests {
         std::os::unix::fs::symlink("loop", jj_dir.join("repo")).unwrap();
         std::os::unix::fs::symlink("repo", jj_dir.join("loop")).unwrap();
         assert!(ctx.revalidate_switch_target(&target).is_err());
+    }
+
+    #[test]
+    fn repair_commands_take_exactly_one_workspace_name() {
+        let issue = WorkspaceIssue::Unlinked(LinkBreak::NoJjDir);
+        for (name, word) in [
+            ("feat", "feat"),
+            ("alpha beta", "'alpha beta'"),
+            ("-all", "-- -all"),
+            ("a'b", "'a'\"'\"'b'"),
+            ("$(echo x)", "'$(echo x)'"),
+            ("line\nbreak", ""),
+        ] {
+            for advice in [
+                repair_advice(name, &issue),
+                forget_refusal(name, "unknown").to_string(),
+            ] {
+                if word.is_empty() {
+                    assert!(
+                        !advice.contains("jj workspace forget") && !advice.contains('\n'),
+                        "{advice}"
+                    );
+                    assert!(
+                        advice.contains("registration") || advice.contains("forget"),
+                        "{advice}"
+                    );
+                } else {
+                    assert!(
+                        advice.contains(&format!("`jj workspace forget {word}`")),
+                        "{advice}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

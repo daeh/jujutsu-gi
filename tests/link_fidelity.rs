@@ -168,6 +168,7 @@ fn ji_create_at(
         hooks: approved_plan(config),
         quiet: false,
         source_expect: None,
+        contained_in: None,
     })
     .expect("ji create")
 }

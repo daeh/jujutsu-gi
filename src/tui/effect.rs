@@ -133,6 +133,7 @@ enum After {
         reopen: Option<CreateForm>,
     },
     Closed {
+        name: String,
         remove: Option<workspace_link::RetainedDir>,
         closes_current: bool,
     },
@@ -171,19 +172,64 @@ pub(super) struct EffectOutput {
     after: After,
 }
 
-/// Run `effect` against `ctx`. Touches no session state, so it can run on a
-/// worker.
-pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext) -> EffectOutput {
-    let mut notices = Notices::default();
-    // The checks a confirmation makes run first, in the job, so a key never
-    // waits on jj; a refusal stops here, before anything is changed.
-    let stopped = |notices, after| EffectOutput {
+fn stopped(notices: Notices, after: After) -> EffectOutput {
+    EffectOutput {
         observed: None,
         refused_stale_default: false,
         notices,
         history: None,
         after,
-    };
+    }
+}
+
+/// Run `effect` against `ctx`. Touches no session state, so it can run on a
+/// worker.
+pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext) -> EffectOutput {
+    let mut notices = Notices::default();
+    // Confirmation probes can snapshot files. Hold one lock from the
+    // first probe through execution. Split can leave an editor open.
+    let repo_lock =
+        if effect.mutates_repository() && !matches!(effect, PendingHandoff::Split { .. }) {
+            match commands::repo_lock::RepoLock::acquire(ctx, true) {
+                Ok(lock) => Some(lock),
+                Err(e)
+                    if !matches!(
+                        effect,
+                        PendingHandoff::Create { .. } | PendingHandoff::ConfirmCreate(_)
+                    ) =>
+                {
+                    if let PendingHandoff::WorkspaceForget { pending } = &effect
+                        && workspace_link::is_identity_refusal(&e)
+                    {
+                        let name = approvals::render_line(&pending.name);
+                        notices.set(
+                            format!("refused to forget {name}: {e:#}"),
+                            StatusLevel::Warning,
+                        );
+                        return stopped(
+                            notices,
+                            After::Stopped {
+                                block: Some(DialogBlock::AttachmentUndetermined),
+                            },
+                        );
+                    }
+                    notices.set(format!("cannot proceed: {e:#}"), StatusLevel::Error);
+                    return stopped(notices, After::NoBaseline);
+                }
+                Err(e) => {
+                    notices.set(super::create_failure_status(&e, None), StatusLevel::Error);
+                    return stopped(
+                        notices,
+                        After::Create {
+                            created: None,
+                            reopen: None,
+                        },
+                    );
+                }
+            }
+        } else {
+            None
+        };
     let effect = match effect {
         PendingHandoff::ConfirmCreate(confirm) => {
             let super::ConfirmCreate {
@@ -205,12 +251,13 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 stopped(notices, After::StaleStop)
             } else {
                 match check_create(ctx, &form, config, repo_name, approval) {
-                    Ok(CreateChecked::Run(params)) => execute(
+                    Ok(CreateChecked::Run(params)) => execute_checked(
                         PendingHandoff::Create {
                             params,
                             form: Box::new(form),
                         },
                         ctx,
+                        repo_lock,
                     ),
                     Ok(CreateChecked::Ask { params, unapproved }) => stopped(
                         notices,
@@ -302,21 +349,23 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
         }
         other => other,
     };
+    execute_checked(effect, ctx, repo_lock)
+}
+
+fn execute_checked(
+    effect: PendingHandoff,
+    ctx: &workspace_link::RepoContext,
+    repo_lock: Option<commands::repo_lock::RepoLock>,
+) -> EffectOutput {
+    let mut notices = Notices::default();
     if let PendingHandoff::WorkspaceForget { pending } = &effect
         && let Err(refusal) = revalidate_forget(ctx, pending)
     {
         notices.set(refusal.text, StatusLevel::Warning);
-        return EffectOutput {
-            observed: None,
-            refused_stale_default: false,
-            notices,
-            history: None,
-            after: After::Stopped {
-                block: refusal
-                    .undetermined
-                    .then_some(DialogBlock::AttachmentUndetermined),
-            },
-        };
+        let block = refusal
+            .undetermined
+            .then_some(DialogBlock::AttachmentUndetermined);
+        return stopped(notices, After::Stopped { block });
     }
     // A mutating effect without a baseline does not run: nothing downstream
     // could notice that the operation had executed against a repository whose
@@ -328,7 +377,8 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
     // `SaveDiff`/`SaveAllDiffs` would make the rescue path mutate the very
     // repository it is rescuing work from, and `DiffKind::DiskOnly` makes no jj
     // call at all. The read itself is gated, not just its error handling.
-    let pre = if effect.mutates_repository() {
+    // Commands with protective snapshots supply a later start for undo.
+    let mut pre = if effect.mutates_repository() {
         match jujutsu::require_single_op_head(ctx) {
             Ok(id) => Some(id),
             Err(e) => {
@@ -350,7 +400,28 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
         None
     };
 
+    // `jj split` runs live in default and snapshots it first. Do that here, so
+    // undoing the split keeps an edit saved before it. Bookmark changes ignore
+    // the working copy, and a snapshot before them would import a branch that
+    // Git moved after the dialog opened, and then delete or move it.
+    if matches!(effect, PendingHandoff::Split { .. }) {
+        let start = jujutsu::assess_default_workspace(ctx)
+            .and_then(|ws| jujutsu::snapshot_ws(ctx, &ws))
+            .and_then(|()| jujutsu::require_single_op_head(ctx));
+        match start {
+            Ok(head) => pre = Some(head),
+            Err(e) => {
+                notices.set(
+                    format!("cannot snapshot default: {e:#}"),
+                    StatusLevel::Error,
+                );
+                return stopped(notices, After::Settle);
+            }
+        }
+    }
+
     let mut history_label: Option<String> = None;
+    let mut create_post = None;
     let mut refused_stale_default = false;
     let after = match effect {
         PendingHandoff::Split { change_id } => {
@@ -364,27 +435,47 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
             is_redo,
             authorize,
         } => {
-            let baseline = pre
-                .clone()
-                .expect("a restore mutates, so it has a baseline");
+            // jj op restore snapshots the working copy itself. Do that
+            // before deciding, including on confirmation: a save while the
+            // question was open must also be visible to the head check.
+            let baseline = match commands::snapshot_for_history(ctx)
+                .and_then(|()| jujutsu::require_single_op_head(ctx))
+            {
+                Ok(head) => head,
+                Err(e) => {
+                    notices.set(
+                        format!("could not check for pending edits: {e:#}"),
+                        StatusLevel::Error,
+                    );
+                    return stopped(
+                        notices,
+                        match authorize {
+                            Authorize::History { .. } => After::ConfirmAgain { is_redo },
+                            Authorize::Observed(_) => After::Stopped { block: None },
+                        },
+                    );
+                }
+            };
+            // `Err` is "cannot determine", which asks, as a "no" does.
+            let only_exports = |start: &OpHeadId, end: &OpHeadId| {
+                matches!(
+                    jujutsu::only_git_exports_between(ctx, start, end, 200),
+                    Ok(true)
+                )
+            };
             let authorized_at = match authorize {
                 // The history rule, anchored to the history rather than to the
                 // moment of the key: authorized at the recorded head when the
-                // resolved head is that head or only snapshots intervened.
-                // `Err` is "cannot determine", which asks, as a "no" does.
-                Authorize::History { expected } => {
-                    let unchanged = baseline == expected
-                        || matches!(jujutsu::only_snapshots_since(ctx, &expected, 200), Ok(true));
-                    if !unchanged {
-                        return EffectOutput {
-                            observed: None,
-                            refused_stale_default: false,
-                            notices,
-                            history: None,
-                            after: After::ConfirmAgain { is_redo },
-                        };
+                // heads match or only Git exports intervened.
+                Authorize::History { expected, gap } => {
+                    let unchanged = baseline == expected || only_exports(&expected, &baseline);
+                    // A restore records a fresh operation. Its live history
+                    // cannot tell us what the next undo crosses between the
+                    // original actions, so check that interval separately.
+                    if !unchanged || gap.is_some_and(|(start, end)| !only_exports(&start, &end)) {
+                        return stopped(notices, After::ConfirmAgain { is_redo });
                     }
-                    expected
+                    baseline
                 }
                 Authorize::Observed(observed) => match observed_head(&observed, baseline) {
                     Some(head) => head,
@@ -409,10 +500,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
             // trusting that the authorization still holds.
             let still_authorized = match jujutsu::require_single_op_head(ctx) {
                 Ok(now) if now == authorized_at => true,
-                Ok(_) => matches!(
-                    jujutsu::only_snapshots_since(ctx, &authorized_at, 200),
-                    Ok(true)
-                ),
+                Ok(now) => only_exports(&authorized_at, &now),
                 Err(_) => false,
             };
             if !still_authorized {
@@ -463,8 +551,9 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
         }
         PendingHandoff::RemoveDirAll { dir } => {
             // The confirmation prompt sat between close's decision and this
-            // deletion, so the pathname is re-proved rather than trusted.
-            match workspace_link::remove_retained_dir(&dir) {
+            // deletion, so the pathname is re-proved rather than trusted, and
+            // the directory is searched again for other workspaces.
+            match commands::removal::remove_workspace_files(ctx, &dir) {
                 workspace_link::GuardedRemoval::Removed => {}
                 workspace_link::GuardedRemoval::NothingToRemove => notices.set(
                     format!("{} was already gone", dir.operational_path().display()),
@@ -472,8 +561,8 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 ),
                 workspace_link::GuardedRemoval::Refused(why) => notices.set(
                     format!(
-                        "refused to remove {}: {why}",
-                        dir.operational_path().display()
+                        "the workspace was closed, but its directory was not removed: {why} — {}",
+                        approvals::render_path(dir.operational_path())
                     ),
                     StatusLevel::Error,
                 ),
@@ -549,7 +638,8 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
         }
         PendingHandoff::BookmarkCreate { name, change_id } => {
             notices.log_err(
-                crate::mutation_rev::refuse_id_shaped_refs(ctx)
+                crate::mutation_rev::refuse_id_shaped_name(&name)
+                    .and_then(|()| crate::mutation_rev::refuse_id_shaped_refs(ctx))
                     .and_then(|()| MutationRev::change(&change_id))
                     .and_then(|rev| jujutsu::create_bookmark_at(ctx, &name, &rev)),
                 "create bookmark",
@@ -625,7 +715,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 };
             };
             // Exact equality, not the action-history route's
-            // "unchanged-or-snapshots-only": an operation selected out of a
+            // Git export exception: an operation selected out of a
             // rendered log is a selection about a state the user was shown. A
             // read failure refuses for the same reason.
             let still_authorized = super::op_log_restore_still_authorized(
@@ -687,7 +777,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 author: params.author.as_deref(),
                 preserve_finder_xattrs: params.preserve_finder_xattrs,
             };
-            match commands::sync::sync_with_info(&sync_params, &params.info) {
+            match commands::sync::sync_with_undo(&sync_params, &params.info, &mut pre) {
                 Ok(operations::SyncOutcome::AlreadyInSync {
                     warnings,
                     post_errors,
@@ -751,6 +841,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 hooks: &params.gate.plan,
                 quiet: true,
                 source_expect: params.source_expect.as_ref(),
+                contained_in: None,
             };
             // Held rather than posted: the creation warnings below would
             // otherwise overwrite it, and "your approval was not saved" is not
@@ -769,7 +860,12 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 // it is the check before the first mutation, and the snapshots
                 // are mutations.
                 .and_then(|()| params.gate.revalidate())
-                .and_then(|()| commands::create::prepare(&create_params))
+                .and_then(|()| {
+                    commands::create::prepare(
+                        &create_params,
+                        repo_lock.expect("Create holds the lock"),
+                    )
+                })
                 .and_then(|prepared| {
                     // A failure to persist permits exactly the run the user
                     // just confirmed and warns: nothing is remembered, so the
@@ -784,7 +880,11 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                     // Point-in-time, against the written store: an approval
                     // this run relies on could have been withdrawn meanwhile.
                     params.gate.revalidate()?;
-                    commands::create::run(&create_params, prepared)
+                    commands::create::run(&create_params, prepared, || {
+                        // Anything a hook or another creator does after the
+                        // release needs a separate undo confirmation.
+                        create_post = Some(jujutsu::require_single_op_head(ctx));
+                    })
                 });
             let mut reopen = None;
             let created = match result {
@@ -807,6 +907,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                         notices.set(blocks.join("\n\n"), StatusLevel::Error);
                         notices.append_warnings(&warnings);
                     }
+                    pre = create_result.undo_start;
                     history_label = Some(format!("create {}", create_result.workspace_name));
                     Some(create_result.workspace_name)
                 }
@@ -849,7 +950,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 preserve_finder_xattrs: params.preserve_finder_xattrs,
             };
             let mut recorded_label = label;
-            let after = match commands::close::close_with_info(&close_params, &info) {
+            let after = match commands::close::close_with_undo(&close_params, &info, &mut pre) {
                 Ok(outcome) => {
                     if let Some(method) = outcome.resolved_operation.close_method_label() {
                         recorded_label = format!("close {} ({method})", close_params.source_name);
@@ -878,6 +979,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                         }
                     }
                     After::Closed {
+                        name: params.source_name,
                         remove: outcome.pending_remove_path,
                         closes_current: outcome.closes_current,
                     }
@@ -911,7 +1013,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
                 author: params.author.as_deref(),
                 preserve_finder_xattrs: params.preserve_finder_xattrs,
             };
-            match commands::transfer::transfer_with_info(&transfer_params, &info) {
+            match commands::transfer::transfer_with_undo(&transfer_params, &info, &mut pre) {
                 Ok(outcome) => {
                     if !outcome.post_errors.is_empty() {
                         let blocks = outcome
@@ -976,7 +1078,7 @@ pub(super) fn execute(effect: PendingHandoff, ctx: &workspace_link::RepoContext)
     // runs can snapshot, and only when there is a record to make, because the
     // read resolves divergence and resolving mutates.
     let history = history_label.map(|label| {
-        let post = match jujutsu::require_single_op_head(ctx) {
+        let post = match create_post.unwrap_or_else(|| jujutsu::require_single_op_head(ctx)) {
             Ok(id) => Some(id),
             Err(e) => {
                 notices.set(
@@ -1106,11 +1208,13 @@ pub(super) fn apply(app: &mut App, out: EffectOutput) -> Option<Mode> {
             reopen_create_after = reopen;
         }
         After::Closed {
+            name,
             remove,
             closes_current,
         } => {
             next = Some(match remove {
                 Some(dir) => Mode::ConfirmRemoveFiles(RemovePrompt {
+                    name,
                     dir,
                     closes_current,
                 }),

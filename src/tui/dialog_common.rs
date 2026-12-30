@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 pub(crate) use crate::commands::types::{SyncMode, SyncModeInfo, TargetWorkspace};
 
 /// Height of the help box (top border + content + bottom border).
-const HELP_BOX_HEIGHT: u16 = 3;
+pub(crate) const HELP_BOX_HEIGHT: u16 = 3;
 /// Maximum number of command lines shown in the preview.
 const MAX_VISIBLE_CMDS: u16 = 6;
 
@@ -60,30 +60,53 @@ pub(crate) fn bookmark_plan_commands(
     plan: &crate::commands::BookmarkPlan,
     shortest: &std::collections::HashMap<String, String>,
 ) -> Vec<Line<'static>> {
-    use super::cmd_spans::{lit, rev};
     use crate::commands::{BookmarkAction, BookmarkDestination};
 
     plan.mutations
         .iter()
-        .map(|m| match &m.action {
-            BookmarkAction::Delete => {
-                Line::from(vec![lit(&format!("jj bookmark delete -- {}", m.name))])
-            }
-            BookmarkAction::Set(destination) => {
-                let target = match destination {
-                    BookmarkDestination::Existing(id) => {
-                        prefix_or_full(shortest, id.as_str()).to_string()
-                    }
-                    BookmarkDestination::NewMerge => "<merge>".to_string(),
-                };
-                Line::from(vec![
-                    lit("jj bookmark set --revision "),
-                    rev(&target),
-                    lit(&format!(" -- {}", m.name)),
-                ])
-            }
+        .map(|m| {
+            let target = match &m.action {
+                BookmarkAction::Delete => None,
+                BookmarkAction::Set(BookmarkDestination::Existing(id)) => {
+                    Some(prefix_or_full(shortest, id.as_str()))
+                }
+                BookmarkAction::Set(BookmarkDestination::NewMerge) => Some("<merge>"),
+            };
+            bookmark_command(&m.name, target)
         })
         .collect()
+}
+
+/// Shared with the manual bookmark actions on close.
+pub(crate) fn bookmark_command(name: &str, target: Option<&str>) -> Line<'static> {
+    use super::cmd_spans::{lit, rev};
+    use crate::jujutsu::{
+        bookmark_symbol, exact_bookmark_pattern, plain_bookmark, portable_shell_name,
+        shell_quote_word,
+    };
+
+    if !portable_shell_name(name) {
+        let action = if target.is_some() { "set" } else { "delete" };
+        return Line::from(format!(
+            "{action} bookmark {}",
+            crate::approvals::render_line(name)
+        ));
+    }
+    let word = if target.is_some() {
+        shell_quote_word(&bookmark_symbol(name))
+    } else if plain_bookmark(name) {
+        shell_quote_word(name)
+    } else {
+        shell_quote_word(&exact_bookmark_pattern(name))
+    };
+    match target {
+        None => Line::from(vec![lit(&format!("jj bookmark delete -- {word}"))]),
+        Some(id) => Line::from(vec![
+            lit("jj bookmark set --revision "),
+            rev(id),
+            lit(&format!(" -- {word}")),
+        ]),
+    }
 }
 
 /// Layout state for dialog rendering.
@@ -428,6 +451,8 @@ mod tests {
                 identities: Vec::new(),
                 destinations: Vec::new(),
             },
+            squash: None,
+            detach_head: None,
         }
     }
 
@@ -448,6 +473,32 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn preview_delete_uses_an_exact_pattern_only_where_needed() {
+        for name in [
+            "qa*", "qa?", "qa[1]", "qa{a,b}", "glob:qa", "qa|alt", "café", "a++b", "a..b", "a.-b",
+            "-qa", "qa+",
+        ] {
+            let line = super::bookmark_command(name, None).to_string();
+            assert_eq!(line, format!("jj bookmark delete -- 'exact:\"{name}\"'"));
+            let set = super::bookmark_command(name, Some("kk")).to_string();
+            assert_eq!(
+                set,
+                format!("jj bookmark set --revision kk -- '\"{name}\"'")
+            );
+        }
+        for name in ["plain", "feat/part--2.1+rev", "A_2---3"] {
+            assert_eq!(
+                super::bookmark_command(name, None).to_string(),
+                format!("jj bookmark delete -- {name}")
+            );
+            assert_eq!(
+                super::bookmark_command(name, Some("kk")).to_string(),
+                format!("jj bookmark set --revision kk -- {name}")
+            );
+        }
     }
 
     #[test]
@@ -478,6 +529,26 @@ mod tests {
         assert_eq!(
             rendered(&plan, &HashMap::new()),
             vec!["jj bookmark set --revision <merge> -- feat"]
+        );
+    }
+
+    #[test]
+    fn bookmark_repair_commands_quote_the_name() {
+        let plan = plan_of(vec![
+            set("a$b", "kkkkkkkkllllllll"),
+            set("it's", "kkkkkkkkllllllll"),
+            BookmarkMutation {
+                name: "two words".into(),
+                action: BookmarkAction::Delete,
+            },
+        ]);
+        assert_eq!(
+            rendered(&plan, &HashMap::new()),
+            [
+                r#"jj bookmark set --revision kkkkkkkkllllllll -- '"a$b"'"#,
+                r#"jj bookmark set --revision kkkkkkkkllllllll -- '"it'"'"'s"'"#,
+                r#"jj bookmark delete -- 'exact:"two words"'"#,
+            ]
         );
     }
 

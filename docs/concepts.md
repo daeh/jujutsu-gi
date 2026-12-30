@@ -38,6 +38,50 @@ This governs the `@` markers in `ji ls` and the TUI,
 the source of `close`, `transfer`, and `sync` without `--source`,
 and the follow-up `cd` after closing the current workspace.
 
+## Nested workspaces
+
+Use [`ji new --nested`](cli.md#nested-workspaces) to create a workspace inside the current one,
+for example when an agent can write only there.
+Several agents can create separate workspaces, work in parallel,
+and close their workspaces into the same target.
+A [repository lock](cli.md#taking-turns-in-one-repository) serializes creation and close operations.
+Plain `jj` commands and file edits do not wait for the lock.
+
+This example starts in `default` in a repository named `project` with the default path template.
+
+```console
+$ ji new feat-a --nested --message "Build feature A"
+/path/to/project/.ji/workspaces/project.feat-a
+$ ji new feat-b --nested --message "Build feature B"
+/path/to/project/.ji/workspaces/project.feat-b
+# …work in each…
+$ ji close default --source project.feat-a --delete-files
+$ ji close default --source project.feat-b --delete-files
+```
+
+Wait for `ji new` to return before writing in the workspace.
+If creation fails, ji may remove the directory.
+Wait for each agent to finish writing before closing its workspace.
+The close misses a file saved after ji's last snapshot, and `--delete-files` removes it.
+
+After a merge close, the source's
+[singular bookmark](operations.md#singular-bookmark-automatic-behavior) stays on its effective head.
+The target's singular bookmark, if any, moves to the merge. `adaptive` refuses a source with no
+changes relative to the target. A [non-trivial description](#trivial-revisions) alone can count as a
+change. Use `--method abandon` for an unused workspace.
+
+Ignore files under `.ji/` keep nested files out of the parent's snapshots and searches.
+Search works normally inside each workspace.
+Tools that bypass ignore files can find nested files from the parent.
+Tools that look up the directory tree can pick up the parent's configuration or dependencies.
+If `default` is colocated and jj's `git.colocate` is `false`, the nested workspace has no `.git`.
+Git commands there search upwards and can act on the parent's repository.
+See [Git worktrees](#creating-a-workspace).
+
+Sandbox limits follow from where jj stores its data.
+A read-only `.git` blocks creation and snapshots in a colocated repository.
+From a secondary workspace, you also need write access to the shared store in `default`.
+
 ## Heads, triviality, and effective heads
 
 Three different things get called a "head" around ji. They are not variants of one idea.
@@ -82,7 +126,7 @@ a real description stops the walk.
 
 Two things use something else:
 
-- **The disposal set for `close --method abandon`** — see [revision sets](#three-revision-sets).
+- **The disposal set for `close --method abandon`** — see [revision sets](#revision-sets).
 - **The bookmark columns in `ji ls` and the TUI** — a bookmark is shown as being "at the head" when
   it sits on the first revision of the workspace's displayed list, falling back to the working-copy
   commit.
@@ -116,17 +160,18 @@ The state is two booleans: whether each effective head is at the selected fork p
 The `adaptive` method reads the sync state and dispatches to a concrete method; see
 [adaptive resolution](operations.md#adaptive-resolution).
 
-### Three revision sets
+### Revision sets
 
-ji works with three different sets of revisions, and keeps them apart deliberately. None of them
-means "the revisions this workspace owns" — two non-default ranges can overlap once one workspace
-takes in the other's work, and `::default@` includes ancestors that originated elsewhere.
+The revision list can include work shared with another workspace.
+For squash and abandon, that includes the other workspace's working-copy commit and its ancestors.
 
-| Set                                                      | Revset              | Produced for                                                                                                                            |
-| -------------------------------------------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| A non-default workspace's default-relative revision list | `default@.."<ws>"@` | the TUI revision list and `→`/`←`; `close --method abandon`; and `ji ls`, which computes it to classify bookmarks without displaying it |
-| The ancestry shown for the `default` workspace           | `::default@`        | the same surfaces, for `default` only                                                                                                   |
-| Source-side input to rebase and squash                   | `lca..src_eff`      | `transfer --method rebase`, and the squash step of `squash` / `squash`                                                                  |
+| Set                                     | Starting revset     | Used for                                                                  |
+| --------------------------------------- | ------------------- | ------------------------------------------------------------------------- |
+| A non-default workspace's revision list | `default@.."<ws>"@` | The TUI revision list and `→`/`←`, and bookmark classification in `ji ls` |
+| Ancestry of `default`                   | `::default@`        | The same displays for `default`                                           |
+| Rebase input                            | `lca..src_eff`      | `transfer --method rebase`                                                |
+| Squash input                            | `lca..src_eff`      | Close and transfer, excluding revisions shared with another workspace     |
+| Revisions to abandon                    | `default@.."<ws>"@` | `close --method abandon`, with the same exclusion                         |
 
 Read `x..y` as jj defines it — `::y ~ ::x`, the ancestors of `y` that are not ancestors of `x`. It
 is a set, not a path, and none of these is necessarily linear. In particular `lca..src_eff` is not
@@ -138,16 +183,23 @@ One consequence worth knowing before you run `transfer --method rebase`:
 revisions outside the nominal range — including one serving as another workspace's working-copy
 commit.
 
+Both [squash methods](operations.md#transfer-squash) require at least one revision of the source's
+own. For example, if you run `ji new` inside a workspace and branch from its effective head, the
+child shares all that work. The parent needs a revision of its own before you can squash it while
+the child still depends on it.
+
 ## Creating a workspace
 
 `ji new` picks the **parent** for the new workspace's working-copy commit. It never reuses an
 existing revision as the working copy itself: `jj workspace add` always creates a fresh child.
 
-In a colocated repository, jj 0.48 gives each new workspace its own Git worktree:
+When `default` is colocated, jj 0.48 normally gives each added workspace its own Git worktree, with
 a `.git` file (gitlink) at the workspace root and a `.jj/.gitignore` file.
 Git's HEAD is detached at the working-copy commit's parent,
 or unborn when that parent is the root commit.
-`ji new` follows jj's default; set jj's `git.colocate = false` to opt out.
+`ji new` follows jj's `git.colocate` setting.
+With `git.colocate = false`, jj creates no `.git` file.
+In a [nested workspace](#nested-workspaces) Git then uses the enclosing worktree if it finds one.
 See [export to Git](operations.md#export-to-git)
 for when ji exports its own mutations and reports warnings.
 
@@ -168,38 +220,28 @@ operation. Stepping the source in the third case leaves the two new working-copy
 rather than parent and child. Treat that as a reading of the graph rather than a guarantee: the
 exception above shows it is not one.
 
-**Creation unwinds what it can, and is still not transactional.** Phases run in order:
-hook approval, preflight, entry and source snapshots, revision classification, optional source step,
-path preparation, `jj workspace add`, staleness repair and metadata restore, bookmark, Git export,
-template files, `[pre-start]`, `[post-start]`.
-When a phase fails, ji attempts a best-effort **unwind** of what it has already done,
-in reverse order: delete the bookmark it created,
-forget the workspace registration without snapshotting it,
-remove the destination directory if ji created it,
-and put the source workspace back on the revision it was on,
-abandoning the `(ji::step-forward)` revision if that revision is still exactly the one ji made.
-In a colocated anchor, ji exports after the bookmark and before hooks,
-and again after unwind mutations.
-An export failure warns and creation continues.
-Because ji then cannot prove the head is the one it left,
-a later failing hook keeps the workspace registration and directory instead of removing them.
+**Creation unwinds what it can.** See
+[the order of the steps](cli.md#phases-and-what-a-failure-leaves-behind) and
+[how ji locks the repository](cli.md#taking-turns-in-one-repository).
+On failure, the CLI tries to forget the workspace without snapshotting it, delete the bookmark it
+created, remove the destination, and restore the source. It keeps a bookmark that moved or whose
+target it cannot verify.
 
-Each qualifier there is doing work, and none of them adds up to a transaction:
-
-- **Hook side effects are never undone.** ji removes the destination directory; what a hook did
-  outside it stands.
+- **Hook effects outside the destination remain.**
+  If ji detects changes in the destination directory or cannot determine whether it changed,
+  it keeps the directory.
+  The workspace may also remain registered.
 - **Only a directory ji created is removed.** After proving the path absent,
   ji creates the destination directory itself and jj fills it.
   If `jj workspace add` fails, ji removes it only if it is still the same, empty directory,
   then removes any still-empty, unchanged parent directories it created.
   A replacement or a directory ji cannot verify is left alone and reported.
-- **The source is touched only if it is still where ji left it**: same registered path, same
-  revision. Otherwise ji leaves it alone and says so. If the step's identity could not be recorded,
-  no source command is issued at all.
-- **The step-forward revision survives if it has gained anything.** Restoring the source snapshots
-  the working copy, so edits made in the meantime land in that revision and abandoning it would
-  discard them. It is likewise kept if something descends from it, names it, or sits on it.
-- **A failed unwind step is reported, not retried.** Whatever it could not undo is named in the
+- **The source stays where it is if it changed.** ji checks the directory and the exact commit it
+  left there, including after snapshotting pending edits. A move, a rebase, or a save on the
+  step-forward revision can prevent restoration.
+- **ji abandons the `(ji::step-forward)` revision only if it is still the empty step it made.**
+  A descendant, a reference, or a workspace on that revision also keeps it.
+- **ji reports failed unwind steps.** Whatever it could not undo is named in the
   error.
 
 Past `jj workspace add` the two surfaces diverge deliberately: the CLI unwinds and stops, while the
@@ -212,59 +254,57 @@ TUI keeps the workspace and reports.
 | Git export                          | warn; later hook failure keeps workspace          | warn, continue                                 |
 | hook variables                      | unwind, stop                                      | report; templates and both hook phases skipped |
 | template files                      | unwind, stop                                      | report, carry on into both hook phases         |
-| `[pre-start]`                       | unwind, stop — destination kept if the hook wrote | report; `[post-start]` still launches          |
+| `[pre-start]`                       | unwind, stop (see the directory comparison below) | report; `[post-start]` still launches          |
 | `[post-start]` launch               | reported; exit status unchanged                   | reported                                       |
 
-Hook output and uncertain registration evidence can keep the destination during unwind. ji
-inventories the destination after writing template files and compares it after a `[pre-start]`
-failure: unchanged means the directory is removed and `ji new` can simply be run again, changed
-means it is kept so the hook's output survives. The inventory is deliberately shallow — path, entry
-type, size, modification time, symlink target — so a change of *mode* or of an extended attribute
-alone, or a rewrite preserving both size and mtime, reads as no change. A tree too large to
-inventory, or one ji could not walk, counts as changed.
+After writing template files, ji records each entry's path, type, size, and modification time.
+For symlinks, it also records the target.
+If a `[pre-start]` hook fails, ji compares the directory with that inventory.
+It can miss changes limited to permissions or extended attributes
+and rewrites that preserve both size and modification time.
+If the directory is too large to inventory or ji cannot read it, ji keeps it.
 [troubleshooting.md](troubleshooting.md#a-ji-new-failed-part-way-through) lists what can still be
 left behind and how to clear it.
 
-The **hook approval** and the **preflight** are the exceptions, and they come first for that reason.
-Approval is ahead of everything because a decline must leave the repository untouched
-([configuration.md](configuration.md#hook-approvals)).
-It is also the one phase that can write outside the repository: an approval stays in the global
-store even if a later phase fails.
-Before the first snapshot, the preflight refuses the failures that are predictable from the
-repository's current state: a workspace name already in use, anything already at the destination
-path, and a destination whose last path component jj cannot use as a workspace name,
-or uses only after escaping a control character in it.
-A run that was never going to succeed therefore leaves nothing behind.
-"Anything at the destination" includes a dangling symlink,
-which is an entry even though following it finds nothing.
+[Hook approval](configuration.md#hook-approvals) and preflight precede the first creation snapshot.
+Declining stops `ji new` before it creates a workspace.
+With `JI_LOG=1`, ji has already opened the log in the current workspace's `.ji/`.
+An approval stays in the global store even if creation fails later.
+Preflight rejects a taken workspace name and an occupied destination, including a dangling symlink.
+For `--nested`, ji then prepares the [ignore files](cli.md#phases-and-what-a-failure-leaves-behind).
 
-Two workspaces are snapshotted by ji, and they are not always the same one: the workspace `ji new`
-was invoked from, and the workspace the new one branches from. Both snapshots are best-effort — a
-failure is reported and creation continues, because the Finder-metadata capture reads the disk
-regardless and a missed snapshot only shrinks the file list it works from. Neither is undone by the
-unwind; they are ordinary repository operations.
+ji snapshots the workspace where it resolves the revision and the source it may step forward.
+On the CLI both are the current workspace.
+In the TUI the first is `default` and the source is the selected workspace.
+ji snapshots a shared directory only once in this pass.
+It stops if either workspace is stale or its identity cannot be verified.
+Other initial snapshot failures produce a warning.
+Pending edits may then be missing from the chosen parent and from the source's Finder metadata list.
+If the source needs to step forward, ji must snapshot it successfully before moving it.
+An unwind leaves the snapshots in place.
 
-A third workspace can be snapshotted, and not by ji: `jj workspace add` runs from the **repository
-root**, and jj's own command setup may snapshot that workspace before it validates anything — so a
-name collision is free only as far as ji's preflight, not as far as jj. ji runs the add there on
-purpose. `jj workspace add` copies sparse patterns from the workspace it runs in, so moving the call
-would silently change which files every new workspace materializes.
+ji runs `jj workspace add` in `default`, so jj can also snapshot `default` when the CLI runs
+elsewhere. The added workspace inherits the sparse patterns of `default`.
 
 ## Helper revisions and ji's descriptions
 
 ji marks the revisions it creates with a bracketed prefix, so you can recognise them in `jj log` and
 filter them out.
 
-| Description            | What it is                                                                                |
-| ---------------------- | ----------------------------------------------------------------------------------------- |
-| `(ji::step-forward)`   | An empty revision ji adds so a workspace is not left sitting on another's tip             |
-| `(ji::fast-forward) …` | The revision `transfer` creates when moving one workspace onto the other's effective head |
-| `(ji::merge) …`        | A merge whose parents are the two effective heads                                         |
-| `(ji::squash) …`       | Not a revision ji creates — a description on the **rewritten destination** of a squash    |
+| Description               | What it is                                                                                |
+| ------------------------- | ----------------------------------------------------------------------------------------- |
+| `(ji::step-forward)`      | An empty revision ji adds so a workspace is not left sitting on another's tip             |
+| `(ji::fast-forward) …`    | The revision `transfer` creates when moving one workspace onto the other's effective head |
+| `(ji::merge) …`           | A merge whose parents are the two effective heads                                         |
+| `(ji::merge) abcd + efgh` | An empty, undescribed merge that jj would discard when forgetting the workspace           |
+| `(ji::squash) …`          | Not a revision ji creates — a description on the **rewritten destination** of a squash    |
 
-That last row matters. `jj squash` rewrites its destination, so the destination gets a new commit ID
-while keeping its change ID; what ji does not do is create a separate helper revision for it. The
-squash description is structured, preserving each original revision's text under its own heading.
+When merge, squash, fast-forward, adaptive, or detach would lose an empty merge, ji describes it
+before forgetting the workspace. In `(ji::merge) abcd + efgh`, the placeholders stand for the first
+four characters of each parent's change ID.
+
+`jj squash` changes the destination's commit ID and keeps its change ID.
+The squash description preserves each original revision's text under its own heading.
 
 The [`ji-author`](configuration.md#ji-author--string-optional) config key rewrites the author of the
 revisions ji creates, keeping them out of `jj log --revision 'mine()'`. Its reach is narrower than
@@ -287,8 +327,8 @@ Two things are easy to conflate:
 - **Creating a bookmark** — `ji new` *attempts* to create the bookmark you named. A name already in
   use is caught by the preflight, so the CLI refuses before creating anything; the TUI carries on
   and creates the workspace without the bookmark, reporting it. A failure at the bookmark step
-  itself follows the surface table above: the CLI unwinds the whole creation, the TUI keeps the
-  workspace and reports.
+  itself follows the table above. The CLI tries to undo the creation. The TUI keeps the workspace
+  and reports the error.
 - **Being the singular bookmark** — decided later, by re-deriving the name from the template. Give
   `ji new` a custom `--path` and the bookmark it created may not satisfy that derivation, in which
   case it is not picked up by ji's automatic bookmark handling.
@@ -305,7 +345,7 @@ editor, and possibly a coding agent are all issuing jj commands, and a tool that
 every read would fold half-finished edits into commits at unpredictable moments.
 
 The exceptions are the points where a snapshot is load-bearing: the freshness probe when a dialog
-opens, the gate before an operation executes, CLI entry, and the
+opens, [undo and redo](tui.md#undo--redo), the gate before an operation executes, CLI entry, and the
 [pre-execution protection pass](operations.md#pre-execution-protection-snapshot),
 which snapshots attached workspaces in descendant-first order within the third-party and involved
 groups. Third-party workspaces that are positively unattached or whose roots cannot be resolved are
@@ -334,12 +374,12 @@ operation staled unexpectedly.
 | `transfer --method fast-forward-target` | Target moves onto a new `(ji::fast-forward)` child of `src_eff`; the source is stepped forward                                                                                           |
 | `transfer --method fast-forward-source` | The mirror image                                                                                                                                                                         |
 | `transfer --method rebase`              | The source's revisions are replayed onto `tgt_eff`, preserving their change IDs and their shape; the target is stepped forward                                                           |
-| `transfer --method squash`              | The source's revisions are squashed into their first one, then merged with `tgt_eff`; both workspaces step forward                                                                       |
+| `transfer --method squash`              | The source's own revisions are combined and merged with `tgt_eff`. Both workspaces step forward                                                                                          |
 | `close --method merge`                  | Source forgotten; target's `@` **is** the merge — no step-forward                                                                                                                        |
-| `close --method squash`                 | Source forgotten; its revisions squashed, then merged; target's `@` is the merge                                                                                                         |
+| `close --method squash`                 | Source forgotten. Its own revisions are combined and merged with `tgt_eff`. The target's `@` is the merge                                                                                |
 | `close --method fast-forward`           | Source forgotten; target's `@` moves onto `src_eff` with `jj edit`, creating nothing                                                                                                     |
-| `close --method detach`                 | Source forgotten; its revisions stay in the graph, reachable as an anonymous branch unless a bookmark still names them. Unreferenced trivial heads are abandoned                         |
-| `close --method abandon`                | Source forgotten and its revisions abandoned, capped at 50; the singular bookmark is deleted                                                                                             |
+| `close --method detach`                 | Source forgotten. The work stays in the graph, subject to trivial-head cleanup                                                                                                           |
+| `close --method abandon`                | Source forgotten. Up to 50 revisions no other workspace uses are abandoned and the singular bookmark is deleted                                                                          |
 
 "Fast-forward" is ji's label, borrowed from git. It is not jj command terminology — the word does
 not appear in jj's documentation — and it means something slightly different on each surface above.
@@ -382,18 +422,19 @@ itself. A substituted value is also never rescanned, so a value containing `{{ �
 inserted literally rather than expanded again. File templates are substituted verbatim; they are
 file contents, not command lines.
 
-**Revision content is not discarded outside `--method abandon` — but revisions are.** The squash
-methods move your changes into another revision first: jj removes the destination from the source
-set, rewrites it with the combined content, and abandons each remaining source once it is empty.
-Cleanup abandons only revisions ji has classified as trivial.
+**Squash and cleanup both remove revisions.** A squash folds the source's own work into one
+revision, usually the oldest in a linear run. If the source merged another workspace's work above
+that revision, ji folds into the newest one to keep the merge.
+[Cleanup](operations.md#reading-the-command-sequences) removes unreferenced trivial heads after
+sync, transfer, and close. It preserves every workspace's working-copy commit and its ancestors.
 
 **Undo does not reverse everything an operation did.** `Z` and `Y` work by recording the operation
 log's head before and after a TUI action and running `jj op restore` — which restores jj's state and
 nothing else. Deleted workspace directories, generated template files, restored xattrs, completed
 hook side effects, and background processes are all outside it. The delete-files step is not
 recorded in ji's action history at all, so undo cannot reach it. Nor is a hook approval, which is
-stored outside the repository entirely — `Z` cannot withdraw one. And where jj operations happened
-outside ji between the recorded points, restoring will revert those too.
+stored outside the repository entirely — `Z` cannot withdraw one. See
+[Undo / redo](tui.md#undo--redo) for the confirmation before crossing work between actions.
 
 After a close, `Z` restores the workspace's registration and recorded path,
 but not its Git worktree.
@@ -401,9 +442,9 @@ If the directory still exists, run `jj git colocation enable` inside it to recre
 
 **Multi-step operations are not atomic.** Close forgets the source workspace before it merges,
 squashes, or edits; transfer and sync create and rewrite revisions before their bookmark and
-staleness steps. A failure part-way leaves the earlier steps done.
-The recovery hint gives `jj op restore <op>` for the operation before the command's first mutation,
-after its protection snapshots, or points to `jj op log` if the operation log had diverged.
+staleness steps. A failure part-way leaves the earlier steps done. For a close that stops after
+forgetting the source, follow the
+[recovery hint](troubleshooting.md#close-stopped-after-forgetting-the-workspace).
 [operations.md](operations.md#failure-boundaries) gives the boundary for each method. `ji new` is
 the one that tries to clean up after itself — best-effort, not atomic, and with residue it names
 rather than hides.

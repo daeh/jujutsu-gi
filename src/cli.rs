@@ -73,11 +73,16 @@ pub enum Commands {
         /// Create workspace if it doesn't exist, switch if it does
         #[arg(long)]
         create_if_necessary: bool,
+
+        /// Create the workspace inside the current one, under .ji/workspaces/,
+        /// and print its absolute path to stdout instead of changing directory
+        #[arg(long, conflicts_with_all = ["path", "create_if_necessary"])]
+        nested: bool,
     },
 
     /// Close a workspace into a target
     Close {
-        /// Target workspace (positional unless --source is used)
+        /// Target workspace (positional, defaults to 'default' with --source)
         #[arg(add = crate::completion::workspace_completer())]
         target: Option<String>,
 
@@ -96,7 +101,7 @@ pub enum Commands {
 
     /// Transfer changes between workspaces
     Transfer {
-        /// Target workspace (positional unless --source is used)
+        /// Target workspace (positional, defaults to 'default')
         #[arg(add = crate::completion::workspace_completer())]
         target: Option<String>,
 
@@ -111,7 +116,7 @@ pub enum Commands {
 
     /// Sync current workspace with a target
     Sync {
-        /// Target workspace (positional unless --source is used)
+        /// Target workspace (positional, defaults to 'default')
         #[arg(add = crate::completion::workspace_completer())]
         target: Option<String>,
 
@@ -275,4 +280,27 @@ pub fn completion_command() -> clap::Command {
     }
 
     process(Cli::command(), true)
+}
+
+#[test]
+fn target_help_explains_positional_defaults() {
+    let mut command = Cli::command();
+    let default_target = "Target workspace (positional, defaults to 'default')";
+    for (name, expected) in [
+        (
+            "close",
+            "Target workspace (positional, defaults to 'default' with --source)",
+        ),
+        ("transfer", default_target),
+        ("sync", default_target),
+    ] {
+        let sub = command.find_subcommand_mut(name).unwrap();
+        let target = sub
+            .get_arguments()
+            .find(|arg| arg.get_id() == "target")
+            .unwrap();
+        assert!(target.is_positional());
+        let help = sub.render_long_help().to_string();
+        assert!(help.contains(expected), "{help}");
+    }
 }

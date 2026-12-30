@@ -23,7 +23,7 @@
 pub mod pty;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 pub use ji_test_support::{TEST_EMAIL, TEST_USER, TestEnv};
 
@@ -278,6 +278,97 @@ impl TestRepo {
     #[must_use]
     pub fn ji(&self) -> Command {
         ji_in(&self.env, &self.root)
+    }
+}
+
+/// A repository plus a private hook-approvals store, so a test never touches
+/// the developer's real one.
+pub struct HookRepo {
+    pub base: TestRepo,
+    pub store: PathBuf,
+}
+
+impl Default for HookRepo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HookRepo {
+    /// A jj repo with one commit, plus a private approvals store.
+    #[must_use]
+    pub fn new() -> Self {
+        let base = TestRepo::with_layout(LAYOUT_FLAT);
+        std::fs::write(base.root().join("base.txt"), "base").unwrap();
+        base.jj(&["describe", "-m", "base revision"]);
+        let store = base.tmp().join("approvals").join("approvals.toml");
+        Self { base, store }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        self.base.root()
+    }
+
+    /// Write `.config/ji.toml` with one `[pre-start]` hook.
+    pub fn with_hook(&self, command: &str) -> &Self {
+        let config_dir = self.root().join(".config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("ji.toml"),
+            format!("[pre-start]\nmark = {command:?}\n"),
+        )
+        .unwrap();
+        self
+    }
+
+    /// Run `ji` in the repository, with the private store and no TTY.
+    ///
+    /// `JI_APPROVALS_PATH` is a permitted per-test overlay on the hermetic
+    /// recipe; everything else the binary sees comes from the fixture.
+    pub fn ji(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("run ji")
+    }
+
+    /// [`Self::ji`], not started yet.
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.base.ji();
+        cmd.args(args)
+            .env("JI_APPROVALS_PATH", &self.store)
+            .env_remove("JI_DIRECTIVE_FILE");
+        cmd
+    }
+
+    pub fn workspace_names(&self) -> Vec<String> {
+        self.base
+            .jj(&[
+                "--ignore-working-copy",
+                "workspace",
+                "list",
+                "--template",
+                r#"name ++ "\n""#,
+            ])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn op_head(&self) -> String {
+        self.base.jj(&[
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "--template",
+            "id",
+        ])
+    }
+
+    #[must_use]
+    pub fn marker(&self) -> PathBuf {
+        self.base.tmp().join("hook-ran")
     }
 }
 

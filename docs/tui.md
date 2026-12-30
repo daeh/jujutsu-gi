@@ -156,18 +156,30 @@ the broken-workspace forget prompt remains reachable.
 
 ji records the operation head before and after each undoable TUI action and keeps the pairs in
 `.ji/action-history.json`, so `Z`/`Y` traverse only ji-initiated actions rather than every operation
-in the repository. Three limits are worth knowing:
+in the repository.
+
+Before undo or redo, ji snapshots pending file edits in every workspace it can,
+skipping stale or missing workspaces.
+`Z` and `Y` ask for confirmation if the restore might revert other changes,
+including saved file edits.
+Only jj's `export git refs` operations can intervene without a prompt.
+A second `Z` also checks for work between the two recorded actions, even after a restart.
+
+The prompt does not list the changes.
+Press `Esc` to cancel, then `o` to inspect the [operation log](#operation-log-pane).
+Press `Enter` at the prompt to restore the recorded state, including the files.
+
+Three limits are worth knowing:
 
 - **Only qualifying TUI actions are recorded.** CLI runs are not, and an action whose before and
   after operation heads are identical records nothing.
-- **Persistence is best-effort.** If the history file cannot be written, the failure is silent and
-  the record is lost when the TUI exits.
+- **Persistence is best-effort.** If saving fails, ji warns on the status line.
+  You can still undo in this session, but unsaved records are lost on exit.
 - **`jj op restore` restores jj's state, not the world.** Deleted workspace directories, generated
   template files, restored xattrs, completed hook side effects, background processes, and a hook
   approval you granted — which lives in the global store, outside the repository — are all outside
-  it. The delete-files step is not recorded at all, so `Z` can never bring a directory back. Where
-  jj operations happened outside ji between the two recorded points, undoing reverts those too; ji
-  warns when it detects this.
+  it. The delete-files step is not recorded at all, so `Z` cannot bring a directory back.
+  A restore also reverts other operations within the restored span.
 
 ### Status line
 
@@ -213,11 +225,13 @@ The selected workspace is the source, captured when the dialog opens:
 `n` refuses, with the reason on the status line, when no workspace is selected
 or the selected one cannot be used as a workspace of this repository.
 
-The revision field selects the **parent** of the new workspace's working-copy commit, by the same
-three rules as `ji new --revision` (see [concepts.md](concepts.md#creating-a-workspace)); focusing
-the field shows a hint saying so. One thing differs from the CLI: the workspace stepped forward in
-the non-trivial-head case is the one **selected in the list**, not the one you are standing in. A
-relative workspace path resolves against the repository root on both surfaces.
+The revision field selects the parent by the [same three rules](concepts.md#creating-a-workspace) as
+`ji new --revision`. A typed `@` means `default@` here. On the CLI it means the working-copy commit
+of the workspace containing your current directory. The dialog steps the **selected** workspace
+forward when needed. A relative path resolves against the repository root on both surfaces.
+
+If another ji command holds the [repository lock](cli.md#taking-turns-in-one-repository), the TUI
+waits behind the "Creating workspace" overlay.
 
 The path field is read-only: it is the `workspace-path` template applied to the bookmark, and it
 follows the bookmark as you type. It shows the end of a path wider than the field.
@@ -242,17 +256,26 @@ Printable keys, `y` included, always type into the field: only `Enter` confirms.
 `Enter` is dim until there is a bookmark. Pressed on an incomplete form, it keeps the dialog, marks
 the missing field, and says what is missing.
 
-A creation refused over a value you can change in the form returns to the form, with everything you
-entered and the reason on the status line: a workspace path or name that is already taken, a
-bookmark name with whitespace or control characters, or a revision jj rejects or that names other
-than one revision. Other refusals return to the list.
+If you can fix the input, ji returns to the form with your entries intact and the reason on the
+status line. Examples include a taken path, a
+[shared bookmark name](troubleshooting.md#two-bookmarks-match-one-workspace), a bookmark containing
+whitespace or control characters, or a revision that fails to resolve to one commit. Other refusals
+return to the list.
 
 ### Close and Transfer
 
-Both open the same dialog. `x` opens it in close mode (the source workspace is forgotten after the
-operation); `t` opens it in transfer mode (both workspaces stay open). The dialog lists the
-operations available for the current sync state between source and target, with a preview of what
-each would do.
+`x` opens Close and `t` opens Transfer.
+Close forgets the source workspace.
+Transfer keeps both workspaces open.
+The dialog lists the operations available for the current sync state and previews each one.
+On short screens it drops the diagram first, then the commands, to keep the controls visible.
+
+- Select [abandon](operations.md#close-abandon) to see only the revisions it would abandon.
+  Close offers it even if `default` contains all the source's work.
+  In that case the list says `(no revisions to abandon)`.
+- [Squash](operations.md#transfer-squash) appears only when the source has revisions of its own and
+  no non-empty side branch leaves that set below its tip. If ji cannot check, the dialog reports the
+  error.
 
 #### Reading the preview
 
@@ -285,8 +308,11 @@ is marked: `<merge>` is the revision the operation is about to create, so it has
 | `y` / `Enter` | Execute the highlighted operation                                                                                                  |
 | `Esc`         | Cancel                                                                                                                             |
 
-After a close with delete-files toggled on, a confirmation prompt appears: press `y` to remove the
-files, or `n` or `Esc` to keep them; other keys are ignored.
+[Delete files](operations.md#delete-files-close-only) starts on.
+Use `k` to turn it off before closing if you want to keep the directory.
+With deletion on, ji checks the directory before closing and asks for confirmation afterward.
+Check the workspace name and the end of the path in the prompt.
+Press `y` to remove the files, or `n` or `Esc` to keep them.
 
 ### Sync
 
@@ -323,7 +349,8 @@ Opens on `b`. Lists the bookmarks on the selected workspace with a per-bookmark 
 
 The new-bookmark popup has two fields (name and change ID). `Tab` / `↑` / `↓` switch fields; `→` /
 `←` cycle candidate change IDs; line-editing keys work as in the Create dialog; `Enter` confirms;
-`Esc` cancels.
+`Esc` cancels. ji refuses
+[names that look like full revision IDs](troubleshooting.md#refusing-to-mutate-while-a-ref-is-named-like-a-revision-id).
 
 ### Copy
 
@@ -433,7 +460,7 @@ These keep their dialog: a Sync that is already in sync, a Close or Transfer wit
 to offer, an empty bookmark name, a split with no revision selected, and, in the update-stale
 dialog, saving before the diff has loaded or with nothing selected.
 A refusal from a confirmation's background checks reopens Sync, Close and Transfer with the
-reason in the dialog; a refused Create returns to the list, so its form is typed again.
+reason in the dialog. [Create](#create) keeps the form for input errors.
 Undo and redo say so when there is nothing to undo or redo.
 
 ## Operation log pane
@@ -479,21 +506,21 @@ See [configuration.md](configuration.md#hook-approvals).
 
 ## Summary of dialogs
 
-| Dialog                   | Opened by                                                                | Confirm                 | Cancel                      |
-| ------------------------ | ------------------------------------------------------------------------ | ----------------------- | --------------------------- |
-| Create                   | `n`                                                                      | `Enter`                 | `Esc`                       |
-| Hook approval            | confirming Create, hooks unapproved                                      | `Enter` / `y`           | `n` / `Esc` back to Create  |
-| Close                    | `x`                                                                      | `y` / `Enter`           | `Esc`                       |
-| Transfer                 | `t`                                                                      | `y` / `Enter`           | `Esc`                       |
-| Sync                     | `s`                                                                      | `y` / `Enter`           | `Esc`                       |
-| Bookmarks (tug/delete)   | `b`                                                                      | `y` / `Enter`           | `Esc`                       |
-| New bookmark             | `n` in Bookmarks                                                         | `Enter`                 | `Esc` back to Bookmarks     |
-| Copy                     | `c`                                                                      | `Enter`                 | `Esc`                       |
-| Split (revision picker)  | `v`                                                                      | `Enter`                 | `Esc`                       |
-| Update stale             | `u` on stale workspace                                                   | `y`                     | `Esc`                       |
-| Stale alert              | auto, on stale repo                                                      | `r` to resolve          | `q` / `Esc` quits the TUI   |
-| Config warning           | `n` when the config has warnings                                         | `Enter` unless blocking | `Esc`                       |
-| Op restore               | `R` in the op log pane                                                   | `Enter`                 | `Esc`                       |
-| Undo / redo confirmation | `Z` / `Y` when intervening operations are not known to be snapshots only | `Enter`                 | `Esc`                       |
-| Forget workspace         | `x` on broken non-default workspace                                      | `y`                     | `n` / `Esc`                 |
-| Confirm remove files     | after a close with delete-files                                          | `y`                     | `n` / `Esc` keeps the files |
+| Dialog                   | Opened by                                                 | Confirm                 | Cancel                      |
+| ------------------------ | --------------------------------------------------------- | ----------------------- | --------------------------- |
+| Create                   | `n`                                                       | `Enter`                 | `Esc`                       |
+| Hook approval            | confirming Create, hooks unapproved                       | `Enter` / `y`           | `n` / `Esc` back to Create  |
+| Close                    | `x`                                                       | `y` / `Enter`           | `Esc`                       |
+| Transfer                 | `t`                                                       | `y` / `Enter`           | `Esc`                       |
+| Sync                     | `s`                                                       | `y` / `Enter`           | `Esc`                       |
+| Bookmarks (tug/delete)   | `b`                                                       | `y` / `Enter`           | `Esc`                       |
+| New bookmark             | `n` in Bookmarks                                          | `Enter`                 | `Esc` back to Bookmarks     |
+| Copy                     | `c`                                                       | `Enter`                 | `Esc`                       |
+| Split (revision picker)  | `v`                                                       | `Enter`                 | `Esc`                       |
+| Update stale             | `u` on stale workspace                                    | `y`                     | `Esc`                       |
+| Stale alert              | auto, on stale repo                                       | `r` to resolve          | `q` / `Esc` quits the TUI   |
+| Config warning           | `n` when the config has warnings                          | `Enter` unless blocking | `Esc`                       |
+| Op restore               | `R` in the op log pane                                    | `Enter`                 | `Esc`                       |
+| Undo / redo confirmation | `Z` / `Y` if changes other than Git exports may intervene | `Enter`                 | `Esc`                       |
+| Forget workspace         | `x` on broken non-default workspace                       | `y`                     | `n` / `Esc`                 |
+| Confirm remove files     | after a close with delete-files                           | `y`                     | `n` / `Esc` keeps the files |

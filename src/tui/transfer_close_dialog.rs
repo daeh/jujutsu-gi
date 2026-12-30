@@ -4,6 +4,7 @@ use super::dialog_common::{
 use super::dialog_info::Diagram;
 use crate::commands::BookmarkPlan;
 pub(crate) use crate::commands::types::{BookmarkAction, DialogIntent, Operation};
+use crate::mutation_rev::MutationRev;
 use crate::workspace_link::RepoContext;
 use crate::{commands, graph, jj_utils, jujutsu, jujutsu::OpHeadId, jujutsu::RevisionInfo};
 use crossterm::event::KeyCode;
@@ -15,7 +16,11 @@ use std::path::PathBuf;
 pub(crate) struct CloseDialog {
     pub workspace_name: String,
     pub workspace_path: PathBuf,
+    /// The source's chain, `default@..<source>@`.
     pub revisions: Vec<RevisionInfo>,
+    /// Revisions unique to this workspace's chain, as selected by
+    /// [`commands::close::abandonable_revisions`].
+    pub abandon_revisions: Vec<RevisionInfo>,
     pub delete_files: bool,
     pub intent: DialogIntent,
     pub targets: Vec<TargetWorkspace>,
@@ -45,10 +50,9 @@ pub(crate) struct CloseDialog {
     repo_name: String,
     /// Cached shortest-prefix forms of change IDs (full → shortest).
     shortest_ids: HashMap<String, String>,
-    /// Cached result of `is_effectively_linear`; recomputed when target cycles.
-    squashable: bool,
-    /// Resolved change ID of the squash target (set when squashable is true).
-    squash_target: Option<String>,
+    /// What a squash combines, when squash is offered: the source has commits of
+    /// its own and they are effectively linear. Recomputed when target cycles.
+    squash_range: Option<jj_utils::SquashRange>,
     /// Transient notices rendered at the top of the dialog (stale-refresh
     /// banner, restored-selection notes). Cleared on target cycle.
     pub notice: Vec<String>,
@@ -78,6 +82,7 @@ impl CloseDialog {
         workspace_name: String,
         workspace_path: PathBuf,
         revisions: Vec<RevisionInfo>,
+        abandon_revisions: Vec<RevisionInfo>,
         intent: DialogIntent,
         targets: Vec<TargetWorkspace>,
         default_target_idx: usize,
@@ -90,6 +95,7 @@ impl CloseDialog {
             workspace_name,
             workspace_path,
             revisions,
+            abandon_revisions,
             delete_files: matches!(intent, DialogIntent::Close),
             intent,
             targets,
@@ -103,8 +109,7 @@ impl CloseDialog {
             workspace_path_template,
             repo_name,
             shortest_ids: HashMap::new(),
-            squashable: false,
-            squash_target: None,
+            squash_range: None,
             notice: Vec::new(),
             target_unavailable: None,
             source_missing: false,
@@ -172,25 +177,37 @@ impl CloseDialog {
         };
         // Every cached plan was built against the previous state.
         self.bookmark_plans.clear();
-        self.squashable = self
-            .close_info
-            .as_ref()
-            .map(|info| {
-                graph::is_effectively_linear(&self.ctx, &info.lca, &info.src_effective_head)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        self.squash_target = if self.squashable {
-            self.close_info.as_ref().and_then(|info| {
-                // Same derivation planning and execution use, so the preview's
-                // squash target and the revision squashed into cannot differ.
-                jj_utils::resolve_squash_root(&self.ctx, &info.lca, &info.src_effective_head).ok()
-            })
-        } else {
-            None
+        self.squash_range = match self.offered_squash_range() {
+            Ok(range) => range,
+            Err(e) => {
+                self.notice
+                    .push(format!("could not check whether squash is possible: {e:#}"));
+                None
+            }
         };
         self.recompute_shortest_ids();
         self.ensure_bookmark_plan();
+    }
+
+    /// What a squash combines, if one can be offered.
+    fn offered_squash_range(&self) -> anyhow::Result<Option<jj_utils::SquashRange>> {
+        let Some(info) = &self.close_info else {
+            return Ok(None);
+        };
+        // Same derivation planning and execution use, so the preview and the
+        // revisions squashed cannot differ.
+        let range = jj_utils::find_squash_range(
+            &self.ctx,
+            &self.workspace_name,
+            &info.lca,
+            &info.src_effective_head,
+        )?;
+        Ok(match range {
+            Some(range) if graph::is_effectively_linear(&self.ctx, &range.revisions)? => {
+                Some(range)
+            }
+            _ => None,
+        })
     }
 
     /// Resolve an adaptive selection to the operation execution will actually
@@ -279,7 +296,7 @@ impl CloseDialog {
             ids.push(&t.change_id);
         }
         // Revisions (for abandon display)
-        for r in &self.revisions {
+        for r in &self.abandon_revisions {
             ids.push(&r.change_id);
         }
         // Mode heads
@@ -298,8 +315,8 @@ impl CloseDialog {
                 ids.push(&info.lca);
             }
         }
-        if let Some(id) = &self.squash_target {
-            ids.push(id);
+        if let Some(range) = &self.squash_range {
+            ids.extend(range.revisions.iter().map(MutationRev::as_arg));
         }
         self.shortest_ids = match jujutsu::shortest_change_ids(&self.ctx, &ids) {
             Ok(map) => map,
@@ -453,18 +470,9 @@ impl CloseDialog {
             self.available_operations()
         };
         if self.intent == DialogIntent::Close {
-            ops.push(Operation::Detach);
-            if !self.revisions.is_empty() {
-                ops.push(Operation::Abandon);
-            }
+            ops.extend([Operation::Detach, Operation::Abandon]);
         }
         ops
-    }
-
-    /// Whether the source's unique chain is effectively linear (squashable).
-    /// Cached; recomputed in `recompute_close_mode()`.
-    fn is_squashable(&self) -> bool {
-        self.squashable
     }
 
     /// Merge/sync operations available for the current state.
@@ -474,7 +482,7 @@ impl CloseDialog {
     /// value enum), leaving its execution path intact but unreachable.
     fn available_operations(&self) -> Vec<Operation> {
         let mode = self.close_info.as_ref().map(|i| &i.mode);
-        let squashable = || self.is_squashable();
+        let squashable = || self.squash_range.is_some();
         match self.intent {
             DialogIntent::Transfer => match mode {
                 Some(SyncMode::SourceOnly) => {
@@ -647,7 +655,7 @@ impl CloseDialog {
                 ]
             }
             Operation::Detach => vec![s(" leave revisions in place")],
-            Operation::Abandon => vec![s(" delete all revisions")],
+            Operation::Abandon => vec![s(" delete revisions no other workspace uses")],
         }
     }
 
@@ -688,10 +696,9 @@ impl CloseDialog {
 
     /// Build the list of jj commands that will be executed for a given operation (styled for display).
     pub(crate) fn planned_commands(&self, operation: Operation) -> Vec<Line<'static>> {
-        use super::cmd_spans::{lit, quoted_msg, rev};
+        use super::cmd_spans::{in_workspace, lit, quoted_msg, rev};
 
         let name = &self.workspace_name;
-        let escaped_name = name.replace('\'', "'\\''");
         let mut cmds: Vec<Line<'static>> = Vec::new();
 
         let target_name = self
@@ -704,10 +711,47 @@ impl CloseDialog {
                 .unwrap_or("?"),
         );
 
-        // Helper: "jj workspace forget '<name>'"
-        let forget_cmd = || Line::from(vec![lit(&format!("jj workspace forget '{escaped_name}'"))]);
+        // Helper: "jj squash --into <destination> --from '<newest> | … | <oldest>'".
+        // The destination comes first because a long range runs off the line.
+        let squash_cmd = |range: &jj_utils::SquashRange| {
+            let from: Vec<&str> = range
+                .revisions
+                .iter()
+                .map(|revision| self.shortest(revision.as_arg()))
+                .collect();
+            Line::from(vec![
+                lit("jj squash --into "),
+                rev(self.shortest(range.destination.as_arg())),
+                lit(" --from '"),
+                rev(&from.join(" | ")),
+                lit("' -m "),
+                quoted_msg(&jj_utils::make_desc(jj_utils::Op::Squash, Some("..."))),
+            ])
+        };
+
+        let forget_cmd = || match crate::workspace_link::forget_command(name, true) {
+            Some(command) => Line::from(vec![lit(&command)]),
+            None => Line::from(format!(
+                "forget workspace {}",
+                crate::approvals::render_line(name)
+            )),
+        };
 
         match operation {
+            _ if !matches!(operation, Operation::Detach | Operation::Abandon)
+                && (!jujutsu::portable_shell_name(name)
+                    || !jujutsu::portable_shell_name(target_name)) =>
+            {
+                if self.intent == DialogIntent::Close {
+                    cmds.push(forget_cmd());
+                }
+                cmds.push(Line::from(format!(
+                    "{} workspace {} with {}",
+                    Self::op_label(operation),
+                    crate::approvals::render_line(name),
+                    crate::approvals::render_line(target_name)
+                )));
+            }
             Operation::Merge => {
                 if let Some(info) = &self.close_info {
                     let src_eff = self.shortest(&info.src_effective_head);
@@ -717,7 +761,7 @@ impl CloseDialog {
                     let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
 
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{name}] jj new ")),
+                        in_workspace(name, "jj new "),
                         rev(src_eff),
                         lit(" "),
                         rev(tgt_eff),
@@ -725,11 +769,11 @@ impl CloseDialog {
                         quoted_msg(&merge_msg),
                     ]));
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{name}] jj new -m ")),
+                        in_workspace(name, "jj new -m "),
                         quoted_msg(&step_msg),
                     ]));
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{target_name}] jj new <merge> -m ")),
+                        in_workspace(target_name, "jj new <merge> -m "),
                         quoted_msg(&step_msg),
                     ]));
                 }
@@ -748,20 +792,20 @@ impl CloseDialog {
                     let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
 
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{target_name}] jj new ")),
+                        in_workspace(target_name, "jj new "),
                         rev(src_eff),
                         lit(" -m "),
                         quoted_msg(&ff_msg),
                     ]));
                     if info.src_trivial_id.is_none() {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{name}] jj new -m ")),
+                            in_workspace(name, "jj new -m "),
                             quoted_msg(&step_msg),
                         ]));
                     }
                     if let Some(id) = &info.tgt_trivial_id {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{target_name}] jj abandon ")),
+                            in_workspace(target_name, "jj abandon "),
                             rev(self.shortest(id)),
                         ]));
                     }
@@ -775,20 +819,20 @@ impl CloseDialog {
                     let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
 
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{name}] jj new ")),
+                        in_workspace(name, "jj new "),
                         rev(tgt_eff),
                         lit(" -m "),
                         quoted_msg(&ff_msg),
                     ]));
                     if info.tgt_trivial_id.is_none() {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{target_name}] jj new -m ")),
+                            in_workspace(target_name, "jj new -m "),
                             quoted_msg(&step_msg),
                         ]));
                     }
                     if let Some(id) = &info.src_trivial_id {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{name}] jj abandon ")),
+                            in_workspace(name, "jj abandon "),
                             rev(self.shortest(id)),
                         ]));
                     }
@@ -813,11 +857,11 @@ impl CloseDialog {
                         quoted_msg(&merge_msg),
                     ]));
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{name}] jj new <merge> -m ")),
+                        in_workspace(name, "jj new <merge> -m "),
                         quoted_msg(&step_msg),
                     ]));
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{target_name}] jj new <merge> -m ")),
+                        in_workspace(target_name, "jj new <merge> -m "),
                         quoted_msg(&step_msg),
                     ]));
 
@@ -845,48 +889,36 @@ impl CloseDialog {
                     ]));
                     if info.tgt_trivial_id.is_none() {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{target_name}] jj new -m ")),
+                            in_workspace(target_name, "jj new -m "),
                             quoted_msg(&step_msg),
                         ]));
                     }
                 }
             }
             Operation::Squash => {
-                if let Some(info) = &self.close_info {
+                if let (Some(info), Some(range)) = (&self.close_info, &self.squash_range) {
                     let src_eff = self.shortest(&info.src_effective_head);
                     let tgt_eff = self.shortest(&info.tgt_effective_head);
-                    let lca = self.shortest(&info.lca);
-                    let sq_tgt = self
-                        .squash_target
-                        .as_deref()
-                        .map(|id| self.shortest(id).to_string())
-                        .unwrap_or_else(|| format!("roots({lca}..{src_eff})"));
+                    let squashed = self.shortest(range.destination.as_arg());
                     let detail = format!("{name}@{src_eff} + {target_name}@{tgt_eff}");
                     let merge_msg = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
                     let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
 
+                    cmds.push(squash_cmd(range));
                     cmds.push(Line::from(vec![
-                        lit("jj squash --from "),
-                        rev(&format!("{lca}..{src_eff}")),
-                        lit(" --into "),
-                        rev(&sq_tgt),
-                        lit(" -m "),
-                        quoted_msg(&jj_utils::make_desc(jj_utils::Op::Squash, Some("..."))),
-                    ]));
-                    cmds.push(Line::from(vec![
-                        lit(&format!("[{name}] jj new ")),
-                        rev(&sq_tgt),
+                        in_workspace(name, "jj new "),
+                        rev(squashed),
                         lit(" "),
                         rev(tgt_eff),
                         lit(" -m "),
                         quoted_msg(&merge_msg),
                     ]));
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{name}] jj new -m ")),
+                        in_workspace(name, "jj new -m "),
                         quoted_msg(&step_msg),
                     ]));
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{target_name}] jj new <merge> -m ")),
+                        in_workspace(target_name, "jj new <merge> -m "),
                         quoted_msg(&step_msg),
                     ]));
                 }
@@ -916,30 +948,18 @@ impl CloseDialog {
                 }
             }
             Operation::SquashClose => {
-                if let Some(info) = &self.close_info {
+                if let (Some(info), Some(range)) = (&self.close_info, &self.squash_range) {
                     let src_eff = self.shortest(&info.src_effective_head);
                     let tgt_eff = self.shortest(&info.tgt_effective_head);
-                    let lca = self.shortest(&info.lca);
-                    let sq_tgt = self
-                        .squash_target
-                        .as_deref()
-                        .map(|id| self.shortest(id).to_string())
-                        .unwrap_or_else(|| format!("roots({lca}..{src_eff})"));
+                    let squashed = self.shortest(range.destination.as_arg());
                     let detail = format!("{name}@{src_eff} + {target_name}@{tgt_eff}");
                     let merge_msg = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
 
                     cmds.push(forget_cmd());
-                    cmds.push(Line::from(vec![
-                        lit("jj squash --from "),
-                        rev(&format!("{lca}..{src_eff}")),
-                        lit(" --into "),
-                        rev(&sq_tgt),
-                        lit(" -m "),
-                        quoted_msg(&jj_utils::make_desc(jj_utils::Op::Squash, Some("..."))),
-                    ]));
+                    cmds.push(squash_cmd(range));
                     cmds.push(Line::from(vec![
                         lit("jj new "),
-                        rev(&sq_tgt),
+                        rev(squashed),
                         lit(" "),
                         rev(tgt_eff),
                         lit(" -m "),
@@ -953,12 +973,12 @@ impl CloseDialog {
 
                     cmds.push(forget_cmd());
                     cmds.push(Line::from(vec![
-                        lit(&format!("[{target_name}] jj edit ")),
+                        in_workspace(target_name, "jj edit "),
                         rev(src_eff),
                     ]));
                     if let Some(id) = &info.tgt_trivial_id {
                         cmds.push(Line::from(vec![
-                            lit(&format!("[{target_name}] jj abandon ")),
+                            in_workspace(target_name, "jj abandon "),
                             rev(self.shortest(id)),
                         ]));
                     }
@@ -969,9 +989,9 @@ impl CloseDialog {
             }
             Operation::Abandon => {
                 cmds.push(forget_cmd());
-                if !self.revisions.is_empty() {
+                if !self.abandon_revisions.is_empty() {
                     let mut spans = vec![lit("jj abandon ")];
-                    for (i, r) in self.revisions.iter().enumerate() {
+                    for (i, r) in self.abandon_revisions.iter().enumerate() {
                         if i > 0 {
                             spans.push(lit(" "));
                         }
@@ -998,18 +1018,12 @@ impl CloseDialog {
             match self.bookmark_action {
                 BookmarkAction::Advance => {
                     for bm in &self.bookmarks {
-                        cmds.push(Line::from(vec![
-                            lit("jj bookmark set --revision "),
-                            rev(target_id),
-                            lit(&format!(" -- {bm}")),
-                        ]));
+                        cmds.push(dialog_common::bookmark_command(bm, Some(target_id)));
                     }
                 }
                 BookmarkAction::Delete => {
                     for bm in &self.bookmarks {
-                        cmds.push(Line::from(vec![lit(&format!(
-                            "jj bookmark delete -- {bm}"
-                        ))]));
+                        cmds.push(dialog_common::bookmark_command(bm, None));
                     }
                 }
                 BookmarkAction::NoAction => {}
@@ -1056,28 +1070,88 @@ impl CloseDialog {
             .get(self.selected_index)
             .map(|op| self.planned_commands(*op))
             .unwrap_or_default();
-        // Reserve space for: help box (3) + command lines + info
-        let cmd_lines = cmds.len() as u16;
         let info = all_ops.get(self.selected_index).and_then(|op| {
             let cm = self.close_info.as_ref().map(|i| &i.mode);
             Self::op_diagram(*op, cm).map(|d| d.info())
         });
-        let bottom_h = dialog_common::bottom_section_height(cmd_lines, info.as_ref(), inner.width);
-        // Notices, including a stale refusal's two rows, take priority over
-        // the preview when the pane is short.
-        let top_h = inner
-            .height
-            .saturating_sub(bottom_h)
-            .max(self.notice.len() as u16)
-            .min(inner.height);
+        let target = self.selected_target();
+        let mode_desc = mode_description(
+            self.intent,
+            self.close_info.as_ref().map(|i| &i.mode),
+            &self.workspace_name,
+            target.map_or("default", |t| t.name.as_str()),
+        );
+        let closing = self.intent == DialogIntent::Close;
+        let show_bookmarks = closing && !self.bookmarks.is_empty();
+        let separate = |i: usize| {
+            all_ops[i] == Operation::Detach
+                || (i > 0
+                    && matches!(
+                        all_ops[i - 1],
+                        Operation::AdaptiveMerge | Operation::AdaptiveClose
+                    ))
+        };
 
-        let mut layout = DialogLayout::new(inner, top_h);
+        // Reserve the controls, footer, and at least one revision row before
+        // spending any rows on the diagram or command preview.
+        let controls = all_ops.len().max(1) + usize::from(closing) + usize::from(show_bookmarks);
+        let height = usize::from(inner.height);
+        let available =
+            height.saturating_sub(controls + usize::from(dialog_common::HELP_BOX_HEIGHT));
+        // Even when no name fits, the bookmark toggle needs an overflow count.
+        let detail_rows = available.saturating_sub(usize::from(show_bookmarks));
+        let target = target.filter(|_| detail_rows > 0);
+        let notice_rows = self
+            .notice
+            .len()
+            .min(detail_rows.saturating_sub(usize::from(target.is_some())));
+        let show_mode =
+            !mode_desc.is_empty() && notice_rows + usize::from(target.is_some()) < detail_rows;
+        let details = notice_rows + usize::from(target.is_some()) + usize::from(show_mode);
+        let names = if show_bookmarks {
+            self.bookmarks.len()
+        } else {
+            0
+        };
+        // Two gaps around the target, two around the toggles.
+        let gaps = usize::from(notice_rows > 0)
+            + usize::from(show_mode)
+            + (0..all_ops.len()).filter(|&i| separate(i)).count()
+            + 4;
+        let preview = available.saturating_sub(details + names + gaps + 1);
+        let info =
+            info.filter(|diagram| cmds.len() + usize::from(diagram.height(inner.width)) <= preview);
+        let cmds = if cmds.len() <= preview {
+            cmds.as_slice()
+        } else {
+            &[]
+        };
+        let available = available
+            - cmds.len()
+            - info
+                .as_ref()
+                .map_or(0, |d| usize::from(d.height(inner.width)));
+        let (revisions, none) = if self.selected_op() == Some(Operation::Abandon) {
+            (&self.abandon_revisions, "  (no revisions to abandon)")
+        } else {
+            (&self.revisions, "  (no unique revisions)")
+        };
+        let gap = u16::from(details + names + gaps + revisions.len().max(1) <= available);
+        let remaining = available.saturating_sub(details + gaps * usize::from(gap));
+        // Keep one revision row whenever both lists fit.
+        let name_rows = names.min(if remaining > 1 {
+            remaining - 1
+        } else {
+            remaining
+        });
+        let revision_rows = remaining - name_rows;
+        let mut layout = DialogLayout::new(inner, inner.height);
 
         // --- TOP SECTION ---
 
         // Transient notices (stale-refresh banner, snapshot failures).
-        if !self.notice.is_empty() {
-            for n in &self.notice {
+        if notice_rows > 0 {
+            for n in self.notice.iter().take(notice_rows) {
                 layout.draw_line(
                     frame,
                     &[Span::styled(
@@ -1086,21 +1160,15 @@ impl CloseDialog {
                     )],
                 );
             }
-            layout.skip(1);
+            layout.skip(gap);
         }
 
-        // Revision list
-        if self.revisions.is_empty() {
-            layout.draw_line(
-                frame,
-                &[Span::styled(
-                    "  (no unique revisions)",
-                    Style::default().dim(),
-                )],
-            );
-        } else {
-            let max_revs = top_h.saturating_sub(12) as usize;
-            for (i, rev) in self.revisions.iter().take(max_revs).enumerate() {
+        // Revision list: what the selected operation acts on.
+        if revisions.is_empty() && revision_rows > 0 {
+            layout.draw_line(frame, &[Span::styled(none, Style::default().dim())]);
+        } else if revision_rows > 0 {
+            let max_revs = revision_rows - usize::from(revisions.len() > revision_rows);
+            for (i, rev) in revisions.iter().take(max_revs).enumerate() {
                 let is_head = i == 0;
                 let marker = if is_head { " @" } else { "  " };
                 layout.draw_line(
@@ -1118,56 +1186,35 @@ impl CloseDialog {
                     ],
                 );
             }
-            if self.revisions.len() > max_revs {
+            if revisions.len() > max_revs {
                 layout.draw_line(
                     frame,
                     &[Span::styled(
-                        format!("  ... and {} more", self.revisions.len() - max_revs),
+                        format!("  ... and {} more", revisions.len() - max_revs),
                         Style::default().dim(),
                     )],
                 );
             }
         }
 
-        layout.skip(1);
+        layout.skip(gap);
 
         // Target workspace
-        if let Some(target) = self.selected_target() {
+        if let Some(target) = target {
             layout.draw_target_row(frame, target, self.targets.len() > 1, None);
         }
 
-        layout.skip(1);
+        layout.skip(gap);
 
-        // Mode description
-        {
-            let target_name = self
-                .selected_target()
-                .map(|t| t.name.as_str())
-                .unwrap_or("default");
-            let mode_desc = match self.close_info.as_ref().map(|i| &i.mode) {
-                Some(SyncMode::InSync) => "already in sync \u{2014} nothing to merge".to_string(),
-                Some(SyncMode::SourceOnly) => {
-                    format!("fast-forward {target_name} to {}", self.workspace_name)
-                }
-                Some(SyncMode::TargetOnly) => {
-                    format!("fast-forward {} to {target_name}", self.workspace_name)
-                }
-                Some(SyncMode::Diverged) => {
-                    format!("merge {} and {target_name}", self.workspace_name)
-                }
-                Some(SyncMode::Error(msg)) => msg.clone(),
-                None => String::new(),
-            };
-            if !mode_desc.is_empty() {
-                layout.draw_line(
-                    frame,
-                    &[Span::styled(
-                        format!("  {mode_desc}"),
-                        Style::default().dim(),
-                    )],
-                );
-                layout.skip(1);
-            }
+        if show_mode {
+            layout.draw_line(
+                frame,
+                &[Span::styled(
+                    format!("  {mode_desc}"),
+                    Style::default().dim(),
+                )],
+            );
+            layout.skip(gap);
         }
 
         // Operations (unified navigable list)
@@ -1183,15 +1230,8 @@ impl CloseDialog {
             // Track the number-key index separately from the all_ops index
             let mut num_idx = 0usize;
             for (i, op) in all_ops.iter().enumerate() {
-                // Visual gap before disposal operations and after adaptive
-                if *op == Operation::Detach
-                    || (i > 0
-                        && matches!(
-                            all_ops[i - 1],
-                            Operation::AdaptiveMerge | Operation::AdaptiveClose
-                        ))
-                {
-                    layout.skip(1);
+                if separate(i) {
+                    layout.skip(gap);
                 }
                 let selected = i == self.selected_index;
                 let key = Self::op_key(*op, num_idx);
@@ -1230,9 +1270,9 @@ impl CloseDialog {
             }
         }
 
-        layout.gap();
+        layout.skip(gap);
 
-        if self.intent == DialogIntent::Close && !self.bookmarks.is_empty() {
+        if show_bookmarks {
             let (label, style) = match self.bookmark_action {
                 BookmarkAction::NoAction => ("bookmarks [no action]", Style::default().dim()),
                 BookmarkAction::Advance => ("bookmarks [advance]", Style::default().bold()),
@@ -1241,7 +1281,8 @@ impl CloseDialog {
                 }
             };
             layout.draw_toggle(frame, "b", label, style);
-            for bm in &self.bookmarks {
+            let visible = name_rows.saturating_sub(usize::from(names > name_rows));
+            for bm in self.bookmarks.iter().take(visible) {
                 layout.draw_line(
                     frame,
                     &[Span::styled(
@@ -1250,9 +1291,18 @@ impl CloseDialog {
                     )],
                 );
             }
+            if name_rows > 0 && visible < names {
+                layout.draw_line(
+                    frame,
+                    &[Span::styled(
+                        format!("       ... and {} more", names - visible),
+                        Style::default().dim(),
+                    )],
+                );
+            }
         }
 
-        if self.intent == DialogIntent::Close {
+        if closing {
             let (label, style) = if self.delete_files {
                 ("delete files [on]", Style::default().fg(Color::Red).bold())
             } else {
@@ -1261,12 +1311,17 @@ impl CloseDialog {
             layout.draw_toggle(frame, "k", label, style);
         }
 
-        layout.gap();
+        layout.skip(gap);
 
-        layout.draw_help_box(frame, &self.footer());
+        let mut footer = self.footer();
+        if footer.line().width() > usize::from(inner.width) {
+            footer.spacing.key_gap = 1;
+            footer.spacing.binding_gap = 2;
+        }
+        layout.draw_help_box(frame, &footer);
 
         // --- BOTTOM: command preview + info diagram ---
-        dialog_common::draw_command_preview(frame, inner, layout.y_offset(), &cmds, info.as_ref());
+        dialog_common::draw_command_preview(frame, inner, layout.y_offset(), cmds, info.as_ref());
     }
 }
 
@@ -1283,11 +1338,54 @@ fn accept_key(selected: Option<Operation>, any_operation: bool) -> FooterKey<'st
     key.available(any_operation)
 }
 
+/// The line under the target row: what the sync state means for this dialog.
+///
+/// Close and Transfer share the sync state but not what follows from it. When
+/// only the target has new work, a transfer fast-forwards the source to it,
+/// while a close has nothing to merge and offers only the disposal methods
+/// (see [`CloseDialog::available_operations`]).
+fn mode_description(
+    intent: DialogIntent,
+    mode: Option<&SyncMode>,
+    source: &str,
+    target: &str,
+) -> String {
+    match mode {
+        Some(SyncMode::InSync) => "already in sync \u{2014} nothing to merge".to_string(),
+        Some(SyncMode::SourceOnly) => format!("fast-forward {target} to {source}"),
+        Some(SyncMode::TargetOnly) => match intent {
+            DialogIntent::Transfer => format!("fast-forward {source} to {target}"),
+            DialogIntent::Close => {
+                format!("{target} already contains {source} \u{2014} nothing to merge")
+            }
+        },
+        Some(SyncMode::Diverged) => format!("merge {source} and {target}"),
+        Some(SyncMode::Error(msg)) => msg.clone(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::dialog_common::KeyRole;
     use ratatui::backend::TestBackend;
+
+    /// Every row of `dialog` drawn at 100x40.
+    fn drawn(dialog: &CloseDialog) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|frame| dialog.draw(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
 
     /// The workspace list's rendering: the first line, with control characters
     /// made visible rather than silently dropped by the terminal backend.
@@ -1310,6 +1408,7 @@ mod tests {
                 change_id: "abcdefghijkl".into(),
                 description: "first\u{1e}sep\u{1b}[31m\nsecond line".into(),
             }],
+            vec![],
             DialogIntent::Close,
             vec![],
             0,
@@ -1318,18 +1417,7 @@ mod tests {
             String::new(),
             "repo".into(),
         );
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
-        terminal
-            .draw(|frame| dialog.draw(frame, frame.area()))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect()
-            })
-            .collect();
+        let rows = drawn(&dialog);
         assert!(
             rows.iter()
                 .any(|row| row.contains(r"first\u{1e}sep\u{1b}[31m")),
@@ -1338,6 +1426,36 @@ mod tests {
         assert!(
             !rows.iter().any(|row| row.contains("second line")),
             "{rows:#?}"
+        );
+    }
+
+    /// The description names what the dialog's own methods do. When only the
+    /// target has new work, a transfer fast-forwards the source, while a close
+    /// has nothing to merge and offers only Detach and Abandon: describing the
+    /// transfer there told the user close would move the source.
+    #[test]
+    fn the_mode_description_matches_what_the_intent_offers() {
+        let describe = |intent, mode: SyncMode| mode_description(intent, Some(&mode), "src", "tgt");
+        for intent in [DialogIntent::Transfer, DialogIntent::Close] {
+            assert_eq!(
+                describe(intent, SyncMode::InSync),
+                "already in sync \u{2014} nothing to merge"
+            );
+            assert_eq!(
+                describe(intent, SyncMode::SourceOnly),
+                "fast-forward tgt to src"
+            );
+            assert_eq!(describe(intent, SyncMode::Diverged), "merge src and tgt");
+            assert_eq!(describe(intent, SyncMode::Error("boom".into())), "boom");
+            assert_eq!(mode_description(intent, None, "src", "tgt"), "");
+        }
+        assert_eq!(
+            describe(DialogIntent::Transfer, SyncMode::TargetOnly),
+            "fast-forward src to tgt"
+        );
+        assert_eq!(
+            describe(DialogIntent::Close, SyncMode::TargetOnly),
+            "tgt already contains src \u{2014} nothing to merge"
         );
     }
 
@@ -1366,7 +1484,6 @@ mod tests {
             crate::jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
         )
         .unwrap();
-        // Abandon is offered only for a source with revisions of its own.
         let mut dialog = CloseDialog::new(
             "ws0".into(),
             linked[0].clone(),
@@ -1374,6 +1491,7 @@ mod tests {
                 change_id: "abcdefghijkl".into(),
                 description: "work".into(),
             }],
+            vec![],
             DialogIntent::Close,
             vec![],
             0,
@@ -1400,5 +1518,316 @@ mod tests {
         assert_eq!(footer.main().role, KeyRole::Proceed);
         dialog.selected_index = abandon;
         assert_eq!(dialog.footer().main().role, KeyRole::Destroy);
+    }
+
+    #[test]
+    fn preview_describes_steps_with_unportable_workspace_names() {
+        let mut dialog = CloseDialog::new(
+            r"one\two".into(),
+            "/repo/ws".into(),
+            vec![],
+            vec![],
+            DialogIntent::Close,
+            vec![],
+            0,
+            RepoContext::for_test("/repo".into()),
+            vec![],
+            String::new(),
+            "repo".into(),
+        );
+        dialog.close_info = Some(SyncModeInfo {
+            mode: SyncMode::Diverged,
+            src_effective_head: "kk".into(),
+            tgt_effective_head: "ll".into(),
+            src_actual_head: "kk".into(),
+            tgt_actual_head: "ll".into(),
+            src_actual_commit: String::new(),
+            tgt_actual_commit: String::new(),
+            src_trivial_id: None,
+            tgt_trivial_id: None,
+            src_trivial_ids: vec![],
+            tgt_trivial_ids: vec![],
+            lca: "mm".into(),
+            op_head: OpHeadId::parse(&"a".repeat(128)).unwrap(),
+        });
+        for name in [r"one\two", "line\nbreak"] {
+            dialog.workspace_name = name.to_string();
+            let lines = dialog.planned_commands(Operation::MergeClose);
+            let text = super::super::cmd_spans::lines_to_plain(&lines);
+            assert!(text.contains("merge") && !text.contains("jj "), "{text}");
+            assert!(lines.iter().all(|line| !line.to_string().contains('\n')));
+        }
+    }
+
+    #[test]
+    fn close_repair_commands_quote_the_names() {
+        let mut dialog = CloseDialog::new(
+            "-two words".into(),
+            "/repo/ws".into(),
+            vec![],
+            vec![],
+            DialogIntent::Close,
+            vec![],
+            0,
+            RepoContext::for_test("/repo".into()),
+            vec!["a$b".into()],
+            String::new(),
+            "repo".into(),
+        );
+        dialog.bookmark_action = BookmarkAction::Delete;
+        let lines: Vec<_> = dialog
+            .planned_commands(Operation::Detach)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for command in [
+            "jj workspace forget -- '-two words'",
+            r#"jj bookmark delete -- 'exact:"a$b"'"#,
+        ] {
+            assert!(lines.iter().any(|line| line == command), "{lines:?}");
+        }
+    }
+
+    /// With K and P in the chain and P another workspace's, Abandon names only
+    /// K, while Detach still shows the whole chain. With nothing to abandon it
+    /// stays available, because it still forgets the workspace.
+    #[test]
+    fn abandon_previews_only_what_it_abandons() {
+        let env = ji_test_support::TestEnv::new();
+        let (root, linked) = crate::workspace_link::test_support::repo_tree(env.path(), 1);
+        let ctx = RepoContext::anchor_between_with_env(
+            &linked[0],
+            &root,
+            crate::jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
+        )
+        .unwrap();
+        let kid = RevisionInfo {
+            change_id: "kkkkkkkkkkkk".into(),
+            description: "kid work".into(),
+        };
+        let parent = RevisionInfo {
+            change_id: "pppppppppppp".into(),
+            description: "parent work".into(),
+        };
+        let mut dialog = CloseDialog::new(
+            "ws0".into(),
+            linked[0].clone(),
+            vec![kid.clone(), parent],
+            vec![kid],
+            DialogIntent::Close,
+            vec![],
+            0,
+            ctx,
+            vec![],
+            String::new(),
+            "repo".into(),
+        );
+        let abandon_command = |dialog: &CloseDialog| {
+            dialog
+                .planned_commands(Operation::Abandon)
+                .iter()
+                .map(ToString::to_string)
+                .find(|line| line.starts_with("jj abandon"))
+        };
+        let shows = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+
+        dialog.jump_to(Operation::Detach);
+        let rows = drawn(&dialog);
+        assert!(
+            shows(&rows, "kid work") && shows(&rows, "parent work"),
+            "{rows:#?}"
+        );
+
+        dialog.jump_to(Operation::Abandon);
+        assert_eq!(dialog.selected_op(), Some(Operation::Abandon));
+        assert_eq!(
+            abandon_command(&dialog).as_deref(),
+            Some("jj abandon kkkkkkkkkkkk")
+        );
+        let rows = drawn(&dialog);
+        assert!(
+            shows(&rows, "kid work") && !shows(&rows, "parent work"),
+            "{rows:#?}"
+        );
+        assert!(
+            shows(&rows, "delete revisions no other workspace uses"),
+            "{rows:#?}"
+        );
+
+        dialog.abandon_revisions.clear();
+        dialog.revisions.clear();
+        dialog.jump_to(Operation::Detach);
+        dialog.jump_to(Operation::Abandon);
+        assert_eq!(dialog.selected_op(), Some(Operation::Abandon));
+        assert_eq!(abandon_command(&dialog), None);
+        let rows = drawn(&dialog);
+        assert!(shows(&rows, "(no revisions to abandon)"), "{rows:#?}");
+    }
+
+    /// P is `parent`'s, with a loose child that makes `P..K2` branch. K1 and K2
+    /// are `kid`'s own and linear.
+    #[test]
+    fn squash_previews_and_offers_only_the_sources_own_commits() {
+        let env = ji_test_support::TestEnv::new();
+        let root = env.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        env.jj(&root, &["git", "init", "--no-colocate"]);
+        env.jj(&root, &["describe", "--message", "base"]);
+        let kid = env.path().join("kid");
+        env.jj(
+            &root,
+            &["workspace", "add", "--name", "kid", kid.to_str().unwrap()],
+        );
+        let commit = |file: &str, message: &str| {
+            std::fs::write(kid.join(file), file).unwrap();
+            env.jj(&kid, &["describe", "--message", message]);
+            change(&env, &kid, "@")
+        };
+        env.jj(&kid, &["new", "default@"]);
+        let p = commit("p", "P");
+        env.jj(&kid, &["new", &p]);
+        commit("loose", "loose");
+        env.jj(&kid, &["new", &p]);
+        let k1 = commit("k1", "K1");
+        env.jj(&kid, &["new", &k1]);
+        let k2 = commit("k2", "K2");
+        env.jj(&root, &["new", "--message", "default work"]);
+
+        let root = std::fs::canonicalize(root).unwrap();
+        let recorder = env.jj_recorder();
+        let ctx = RepoContext::anchor_between_with_env(
+            &root,
+            &root,
+            crate::jujutsu::JjEnv::exact(recorder.env_map().clone(), env.tmp_dir().to_path_buf()),
+        )
+        .unwrap();
+        let mut dialog = CloseDialog::new(
+            "kid".into(),
+            kid,
+            vec![],
+            vec![],
+            DialogIntent::Close,
+            vec![TargetWorkspace {
+                name: "default".into(),
+                path: root.clone(),
+                change_id: change(&env, &root, "default@"),
+            }],
+            0,
+            ctx,
+            vec![],
+            String::new(),
+            "repo".into(),
+        );
+        assert!(
+            !dialog
+                .available_operations()
+                .contains(&Operation::SquashClose),
+            "without `parent`, P is the source's own, and its loose child counts"
+        );
+
+        let parent = env.path().join("parent");
+        env.jj(
+            &root,
+            &[
+                "workspace",
+                "add",
+                "--name",
+                "parent",
+                "--revision",
+                &p,
+                parent.to_str().unwrap(),
+            ],
+        );
+        dialog.recompute_close_mode();
+
+        assert!(
+            dialog
+                .available_operations()
+                .contains(&Operation::SquashClose)
+        );
+        assert!(dialog.notice.is_empty(), "{:?}", dialog.notice);
+        for operation in [Operation::SquashClose, Operation::Squash] {
+            let commands: Vec<String> = dialog
+                .planned_commands(operation)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let (k1, k2) = (dialog.shortest(&k1), dialog.shortest(&k2));
+            let squash = format!("jj squash --into {k1} --from '{k2} | {k1}' -m ");
+            assert!(
+                commands.iter().any(|line| line.starts_with(&squash)),
+                "{squash}: {commands:#?}"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .any(|line| line.contains(&format!("jj new {k1} "))),
+                "{commands:#?}"
+            );
+        }
+
+        // A failed read withdraws squash and says so.
+        let query =
+            format!("(children(({k2} | {k1}) ~ heads({k2} | {k1})) ~ ({k2} | {k1})) ~ empty()");
+        let linearity = &["--revision", &query[..]];
+        for (needle, status, stdout, stderr, expected) in [
+            (
+                &["workspace", "list"][..],
+                1,
+                "",
+                "Error: fixture read failed\n",
+                "fixture read failed",
+            ),
+            (
+                linearity,
+                1,
+                "",
+                "Error: fixture read failed\n",
+                "fixture read failed",
+            ),
+            (linearity, 0, "garbage\n", "", "effective linearity"),
+        ] {
+            recorder.respond_once(needle, 0, status, stdout, stderr);
+            dialog.notice.clear();
+            dialog.recompute_close_mode();
+            assert!(
+                !dialog
+                    .available_operations()
+                    .contains(&Operation::SquashClose)
+            );
+            assert!(
+                matches!(&dialog.notice[..], [notice]
+                    if notice.starts_with("could not check whether squash is possible")
+                        && notice.contains(expected)),
+                "{:?}",
+                dialog.notice
+            );
+        }
+
+        // With every commit in use there is nothing to offer, and no failure.
+        env.jj(&parent, &["new", &k2]);
+        dialog.notice.clear();
+        dialog.recompute_close_mode();
+        assert!(
+            !dialog
+                .available_operations()
+                .contains(&Operation::SquashClose)
+        );
+        assert!(dialog.notice.is_empty(), "{:?}", dialog.notice);
+    }
+
+    /// The change id of `revset`, read in `cwd`.
+    fn change(env: &ji_test_support::TestEnv, cwd: &std::path::Path, revset: &str) -> String {
+        env.jj(
+            cwd,
+            &[
+                "log",
+                "--no-graph",
+                "--revision",
+                revset,
+                "--template",
+                "change_id",
+            ],
+        )
     }
 }

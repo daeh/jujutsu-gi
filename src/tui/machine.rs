@@ -65,7 +65,7 @@ pub(super) enum Mode {
         resume: CreateForm,
     },
     OpRestore(SelectedOperation),
-    /// Confirm undo/redo when non-snapshot ops occurred since last ji action.
+    /// Confirm undo/redo if the scan cannot rule out intervening work.
     UndoRedoConfirm {
         is_redo: bool,
     },
@@ -1083,6 +1083,24 @@ mod owner {
                 return (tui, Ok(()));
             };
             let mark = app.status.mark();
+            // Checked before the terminal is surrendered, so a refusal shows
+            // where the user is looking and no editor opens for it.
+            if let Err(e) = crate::mutation_rev::refuse_id_shaped_refs(&app.ctx) {
+                publish(
+                    &mut app,
+                    Notice::new(format!("split: {e:#}"), StatusLevel::Error),
+                );
+                settled_errors = app.status.errors_since(mark);
+                let drained = drain_input(&mut app, events);
+                let tui = Self {
+                    mode,
+                    pending,
+                    job,
+                    app,
+                    settled_errors,
+                };
+                return (tui, drained);
+            }
             let result = (|| {
                 terminal.leave_for_subprocess()?;
                 let output = effect::execute(effect, &app.ctx);

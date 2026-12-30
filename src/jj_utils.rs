@@ -3,8 +3,9 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::mutation_rev::MutationRev;
-use crate::workspace_link::{AssessedWorkspace, RepoContext};
+use crate::mutation_rev::{self, MutationRev};
+use crate::state_dir::StateDir;
+use crate::workspace_link::{AssessedWorkspace, RepoContext, is_identity_refusal};
 use crate::{hooks, jj_json, jujutsu};
 
 #[derive(Debug, Deserialize)]
@@ -12,6 +13,8 @@ use crate::{hooks, jj_json, jujutsu};
 struct HeadRecord {
     #[serde(deserialize_with = "jj_json::change_id")]
     change_id: String,
+    #[serde(deserialize_with = "jj_json::commit_id")]
+    commit_id: String,
     #[serde(rename = "empty")]
     is_empty: bool,
     #[serde(rename = "merge")]
@@ -19,7 +22,7 @@ struct HeadRecord {
     description: String,
 }
 
-const TMPL_ID_EMPTY_MERGE_DESC: &str = r#"json({"change_id" => change_id, "empty" => empty, "merge" => parents.len() > 1, "description" => description}) ++ "\n""#;
+const TMPL_ID_EMPTY_MERGE_DESC: &str = r#"json({"change_id" => change_id, "commit_id" => commit_id, "empty" => empty, "merge" => parents.len() > 1, "description" => description}) ++ "\n""#;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +52,35 @@ struct ChainEmptinessRecord {
     change_id: String,
     empty: bool,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldRecord {
+    #[serde(deserialize_with = "jj_json::change_id")]
+    change_id: String,
+    held: bool,
+}
+
+/// `held`: a workspace's working-copy commit is this revision or descends from it.
+const TMPL_ID_HELD: &str = r#"json({"change_id" => change_id, "held" => self.contained_in("::working_copies()")}) ++ "\n""#;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscardRecord {
+    #[serde(deserialize_with = "jj_json::change_id")]
+    change_id: String,
+    #[serde(deserialize_with = "jj_json::change_ids")]
+    parents: Vec<String>,
+    divergent: bool,
+    discarded: bool,
+}
+
+/// `discarded`: jj abandons this revision when the one workspace on it is
+/// forgotten. That is jj's own rule (jj 0.48.0, `lib/src/repo.rs:1371-1378`):
+/// empty, no description, a visible head, and no other workspace, local
+/// bookmark, or local tag on it.
+/// (`working_copies` is empty when the repository has one workspace.)
+const TMPL_ID_PARENTS_DISCARDED: &str = r#"json({"change_id" => change_id, "parents" => parents.map(|c| c.change_id()), "divergent" => self.divergent(), "discarded" => empty && description.len() == 0 && working_copies.len() < 2 && self.contained_in("visible_heads() ~ bookmarks() ~ tags()")}) ++ "\n""#;
 
 const TMPL_ID_EMPTY: &str = r#"json({"change_id" => change_id, "empty" => empty}) ++ "\n""#;
 
@@ -132,36 +164,11 @@ fn ws_at_revset(ws_name: &str) -> String {
     format!(r#""{}""#, jujutsu::escape_revset_string(ws_name))
 }
 
-/// Change IDs of revisions unique to a workspace relative to default
-/// (`"default"@.."<ws>"@`), the same set `list_workspaces` builds its
-/// per-workspace revision lists from (`jujutsu::RICH_LIST_TEMPLATE`, there as
-/// `default@..commit_id(<working-copy commit>)`). Neither names a workspace by
-/// change id, so a divergent working-copy change cannot make the query
-/// unresolvable. Not an LCA-relative range: the LCA is
-/// source-vs-target and diverges from this definition for non-default targets.
-pub fn workspace_unique_change_ids(ctx: &RepoContext, ws_name: &str) -> Result<Vec<String>> {
-    let revset = format!("{}..{}", ws_head_revset("default"), ws_head_revset(ws_name));
-    let out = jujutsu::run_jj_read(
-        ctx,
-        &[
-            "log",
-            "--no-graph",
-            "--revision",
-            &revset,
-            "--template",
-            TMPL_CHANGE_ID,
-        ],
-    )?;
-    // jj's log order (newest first); a query, so there is no requested order.
-    parse_change_ids(&out, "workspace revisions")
-}
-
 /// Parse [`TMPL_CHANGE_ID`] output into validated change ids, in jj's order.
 ///
-/// Both callers feed an abandonment decision, so anything that is not a
+/// The result feeds an abandonment decision, so anything that is not a
 /// change id must fail here: a stray stdout warning, a truncated id or a
-/// repeated row would otherwise become a "revision", either aborting a
-/// legitimate close through a set mismatch or reaching `jj abandon`.
+/// repeated row would otherwise become a "revision" and reach `jj abandon`.
 fn parse_change_ids(out: &str, what: &str) -> Result<Vec<String>> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut ids = Vec::new();
@@ -211,8 +218,8 @@ pub(crate) fn resolve_change_id(ctx: &RepoContext, revset: &str) -> Result<Strin
 
 /// Filter a list of change IDs to only those that still exist in the repo.
 ///
-/// Wraps each ID in `present()` so that missing IDs resolve to `none()`
-/// instead of erroring (a bare union revset fails on any missing member).
+/// `change_id()` matches nothing for a missing id and all commits for a
+/// divergent one. Take one row per change for this existence check only.
 pub fn filter_existing_revisions<'a>(
     ctx: &RepoContext,
     change_ids: &[&'a str],
@@ -222,7 +229,7 @@ pub fn filter_existing_revisions<'a>(
     }
     let revset = change_ids
         .iter()
-        .map(|id| format!("present({id})"))
+        .map(|id| format!("latest(change_id({id}))"))
         .collect::<Vec<_>>()
         .join(" | ");
     let out = jujutsu::run_jj_read(
@@ -238,6 +245,75 @@ pub fn filter_existing_revisions<'a>(
     )?;
     let found = parse_change_ids(&out, "surviving revisions")?;
     keep_requested_survivors(change_ids, &found)
+}
+
+/// Requested revisions that still exist, in the original order within each list.
+/// `held` contains registered workspaces' working-copy commits and their
+/// ancestors. The remaining revisions go in `free`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Survivors<'a> {
+    pub free: Vec<&'a str>,
+    pub held: Vec<&'a str>,
+}
+
+/// Use a single view of the repository to check which of `ids` still exist
+/// and which are in use by a workspace.
+///
+/// Every workspace counts: `default`, one whose directory is missing, and one
+/// that was registered after the caller last listed them.
+pub fn survivors<'a>(ctx: &RepoContext, ids: &[&'a str]) -> Result<Survivors<'a>> {
+    if ids.is_empty() {
+        return Ok(Survivors::default());
+    }
+    let revset = ids
+        .iter()
+        .map(|id| format!("present({id})"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let out = jujutsu::run_jj_read(
+        ctx,
+        &[
+            "log",
+            "--no-graph",
+            "--revision",
+            &revset,
+            "--template",
+            TMPL_ID_HELD,
+        ],
+    )?;
+    parse_survivors(&out, ids)
+}
+
+/// Parse [`TMPL_ID_HELD`] output. `free` goes to `jj abandon`, so a repeated or
+/// unrequested id is an error, as in [`filter_existing_revisions`].
+fn parse_survivors<'a>(out: &str, requested: &[&'a str]) -> Result<Survivors<'a>> {
+    let mut found = Vec::new();
+    let mut held_ids = HashSet::new();
+    for record in jj_json::json_lines::<HeldRecord>(out, "surviving revisions")? {
+        anyhow::ensure!(
+            !found.contains(&record.change_id),
+            "surviving revisions reports {} more than once",
+            record.change_id
+        );
+        if record.held {
+            held_ids.insert(record.change_id.clone());
+        }
+        found.push(record.change_id);
+    }
+    let (held, free) = keep_requested_survivors(requested, &found)?
+        .into_iter()
+        .partition(|id| held_ids.contains(*id));
+    Ok(Survivors { free, held })
+}
+
+/// Return the IDs that [`survivors`] found in use by a registered workspace.
+/// Ignore revisions that no longer exist.
+pub fn held_by_any_workspace(ctx: &RepoContext, ids: &[&str]) -> Result<HashSet<String>> {
+    Ok(survivors(ctx, ids)?
+        .held
+        .into_iter()
+        .map(str::to_string)
+        .collect())
 }
 
 /// Reduce jj's answer to the requested ids that survived, in the requested
@@ -343,6 +419,10 @@ fn matches_default_new_description(ctx: &RepoContext, revset: &str, desc: &str) 
 /// 2. is not a merge (single parent only)
 /// 3. has a trivial description
 pub fn check_trivial_head(ctx: &RepoContext, revset: &str) -> Result<Option<String>> {
+    Ok(trivial_head(ctx, revset)?.map(|head| head.change_id))
+}
+
+fn trivial_head(ctx: &RepoContext, revset: &str) -> Result<Option<HeadRecord>> {
     // Filter to heads only via revset: exclude revisions that are parents of
     // their own children (i.e. revisions that have descendants).
     let head_revset = format!("({revset}) ~ parents(children({revset}))");
@@ -372,7 +452,7 @@ pub fn check_trivial_head(ctx: &RepoContext, revset: &str) -> Result<Option<Stri
     }
 
     if is_trivial_description(ctx, revset, &head.description)? {
-        Ok(Some(head.change_id))
+        Ok(Some(head))
     } else {
         Ok(None)
     }
@@ -383,12 +463,171 @@ fn parse_head_record(stdout: &str, what: &str) -> Result<HeadRecord> {
     jj_json::json_line(stdout, what)
 }
 
+/// What a close expects of its source's `@`, to tell whether the source moved
+/// or gained work before it was forgotten.
+///
+/// jj keeps the view of every operation, so this also answers for a workspace
+/// that is forgotten by now.
+pub struct SourceChain<'a> {
+    ctx: &'a RepoContext,
+    ws_name: &'a str,
+    planned: &'a WorkspaceHeadInfo,
+    since: jujutsu::OpHeadId,
+    /// [`Self::at`] `since`.
+    records: Vec<WalkRecord>,
+}
+
+impl<'a> SourceChain<'a> {
+    /// Read the chain at operation `since`. `None` if it is not `planned`.
+    pub fn read(
+        ctx: &'a RepoContext,
+        ws_name: &'a str,
+        planned: &'a WorkspaceHeadInfo,
+        since: jujutsu::OpHeadId,
+    ) -> Result<Option<Self>> {
+        let mut chain = Self {
+            ctx,
+            ws_name,
+            planned,
+            since,
+            records: Vec::new(),
+        };
+        chain.records = chain.at(&chain.since)?;
+        if !chain.has_planned_ids(&chain.records) {
+            return Ok(None);
+        }
+        for head in chain.trivial_part(&chain.records) {
+            // By commit id: the change may be divergent.
+            let trivial = head.empty
+                && head.parents == 1
+                && is_trivial_description(ctx, &head.commit_id, &head.description)?;
+            if !trivial {
+                return Ok(None);
+            }
+        }
+        Ok(Some(chain))
+    }
+
+    /// Whether the effective head is `@` itself, empty and undescribed. jj may
+    /// then abandon it along with the workspace; see [`describe_empty_merge`].
+    pub fn may_lose_head(&self) -> bool {
+        self.planned.trivial_ids.is_empty()
+            && self
+                .records
+                .first()
+                .is_some_and(|head| head.empty && head.description.is_empty())
+    }
+
+    /// The workspace's `@` at operation `op` and its ancestors down to where the
+    /// effective head is planned to be, newest first. Empty if the workspace was
+    /// not registered then.
+    ///
+    /// The range is a depth, not a change id: a divergent one names no single
+    /// commit, and `present()` does not suppress that error
+    /// (jj 0.48.0, `lib/src/revset.rs:3159-3176`). The limit matters only below
+    /// a merge, which is a difference in itself.
+    fn at(&self, op: &jujutsu::OpHeadId) -> Result<Vec<WalkRecord>> {
+        let planned = (self.planned.trivial_ids.len() + 1).to_string();
+        let out = jujutsu::run_jj_read(
+            self.ctx,
+            &[
+                "log",
+                "--at-operation",
+                op.as_str(),
+                "--no-graph",
+                "--limit",
+                &planned,
+                "--revision",
+                &format!(
+                    "ancestors(present({}), {planned})",
+                    ws_head_revset(self.ws_name)
+                ),
+                "--template",
+                TMPL_ID_EMPTY_PARENTS_DESC,
+            ],
+        )?;
+        jj_json::json_lines(&out, "workspace head at an operation")
+    }
+
+    fn has_planned_ids(&self, records: &[WalkRecord]) -> bool {
+        records.iter().map(|head| &head.change_id).eq(self
+            .planned
+            .trivial_ids
+            .iter()
+            .chain([&self.planned.effective_head]))
+    }
+
+    /// The records above the effective head.
+    fn trivial_part<'r>(&self, records: &'r [WalkRecord]) -> &'r [WalkRecord] {
+        &records[..self.planned.trivial_ids.len().min(records.len())]
+    }
+
+    /// Whether the workspace had a different chain at any operation since the
+    /// read that has it registered.
+    ///
+    /// Abandon needs the exact commit checked for safety. The other methods
+    /// use the effective head by change id, so an edit to that head is safe.
+    /// They still need the trivial commits above it to remain trivial.
+    ///
+    /// An operation that forked before the read (a long fetch, say) shows an
+    /// older chain. It counts only if it differs from its own parent, which
+    /// means that it moved the source itself.
+    pub fn changed_since(&self, abandon: bool) -> Result<bool> {
+        // Abandon would discard edits even to the effective head. Require
+        // the exact commit checked for safety, including its ancestry.
+        let same = |a: &[WalkRecord], b: &[WalkRecord]| {
+            if abandon {
+                a.first().map(|r| &r.commit_id) == b.first().map(|r| &r.commit_id)
+            } else {
+                same_content(a, b)
+            }
+        };
+        for op in jujutsu::operations_since(self.ctx, &self.since)? {
+            let records = self.at(&op.id)?;
+            if records.is_empty()
+                || (abandon && same(&records, &self.records))
+                || (!abandon
+                    && self.has_planned_ids(&records)
+                    && same_content(
+                        self.trivial_part(&records),
+                        self.trivial_part(&self.records),
+                    ))
+            {
+                continue;
+            }
+            if op.forked {
+                let mut inherited = false;
+                for parent in &op.parents {
+                    inherited |= same(&self.at(parent)?, &records);
+                }
+                if inherited {
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// Equal in everything but the commit ids, which change when an ancestor is
+/// rewritten.
+fn same_content(a: &[WalkRecord], b: &[WalkRecord]) -> bool {
+    fn content(r: &WalkRecord) -> (&str, bool, usize, &str) {
+        (&r.change_id, r.empty, r.parents, &r.description)
+    }
+    a.iter().map(content).eq(b.iter().map(content))
+}
+
 /// All head data needed by sync/close dialogs for a single workspace.
+#[derive(PartialEq, Eq)]
 pub struct WorkspaceHeadInfo {
     /// Change ID of the effective head (@ if non-trivial, @- if trivial).
     pub effective_head: String,
     /// Change ID of the actual @ (always the literal working-copy revision).
     pub actual_head: String,
+    /// Pin content as well as the change before reassigning a working copy.
+    pub actual_commit: String,
     /// If @ is a trivial head, its change ID; None otherwise.
     pub trivial_id: Option<String>,
     /// Consecutive trivial revisions skipped between the actual and effective
@@ -406,26 +645,27 @@ pub fn resolve_workspace_head_info(ctx: &RepoContext, ws_name: &str) -> Result<W
 
     // Call 1: head check + data retrieval (same query as check_trivial_head).
     let head_revset = format!("({ws_at}) ~ parents(children({ws_at}))");
-    let template = TMPL_ID_EMPTY_MERGE_DESC;
-    let stdout = jujutsu::run_jj_read(
-        ctx,
-        &[
-            "log",
-            "--no-graph",
-            "--revision",
-            &head_revset,
-            "--template",
-            template,
-        ],
-    )?;
-
+    let read = |revset: &str| {
+        jujutsu::run_jj_read(
+            ctx,
+            &[
+                "log",
+                "--no-graph",
+                "--revision",
+                revset,
+                "--template",
+                TMPL_ID_EMPTY_MERGE_DESC,
+            ],
+        )
+    };
+    let stdout = read(&head_revset)?;
     if stdout.is_empty() {
-        // @ is not a graph head: not trivial, effective head = actual head = @.
-        // Call 2: resolve @'s change_id.
-        let actual = resolve_change_id(ctx, &ws_at)?;
+        // An interior working copy is never treated as a trivial head.
+        let actual = parse_head_record(&read(&ws_at)?, "workspace working copy")?;
         return Ok(WorkspaceHeadInfo {
-            effective_head: actual.clone(),
-            actual_head: actual,
+            effective_head: actual.change_id.clone(),
+            actual_head: actual.change_id,
+            actual_commit: actual.commit_id,
             trivial_id: None,
             trivial_ids: Vec::new(),
         });
@@ -450,6 +690,7 @@ pub fn resolve_workspace_head_info(ctx: &RepoContext, ws_name: &str) -> Result<W
         Ok(WorkspaceHeadInfo {
             effective_head: target.change_id,
             actual_head: change_id.clone(),
+            actual_commit: head.commit_id,
             trivial_id: Some(change_id),
             trivial_ids,
         })
@@ -459,6 +700,7 @@ pub fn resolve_workspace_head_info(ctx: &RepoContext, ws_name: &str) -> Result<W
         Ok(WorkspaceHeadInfo {
             effective_head: change_id.clone(),
             actual_head: change_id,
+            actual_commit: head.commit_id,
             trivial_id: None,
             trivial_ids: Vec::new(),
         })
@@ -756,19 +998,33 @@ fn check_emptiness(
 /// IDs must be ordered from the former workspace tip toward its effective
 /// head. Each revision is re-checked immediately before it is abandoned; doing
 /// this sequentially makes the next interior revision a head before checking
-/// it. A bookmark stops cleanup and is preserved exactly; bookmark policy is
-/// the caller's responsibility.
+/// it. A bookmark or a divergent change stops cleanup. Bookmark policy is
+/// the caller's responsibility, and a change id cannot tell us which of
+/// several commits to abandon.
+///
+/// Stop without error at a workspace's working-copy commit or any of its
+/// ancestors. Abandoning it could move the workspace and drop the revision's
+/// description. The mutation checks again that the commit is the same,
+/// is still empty, and is unused by any workspace.
 pub fn abandon_trivial_heads(ctx: &RepoContext, change_ids: &[&str]) -> Result<()> {
     let existing = filter_existing_revisions(ctx, change_ids)?;
     for id in existing {
-        if !jujutsu::local_bookmarks_on(ctx, id)?.is_empty() {
+        if jujutsu::cleanup_is_pinned(ctx, id)? {
             break;
         }
-        anyhow::ensure!(
-            check_trivial_head(ctx, id)?.is_some(),
-            "revision is no longer a trivial head: {id}"
-        );
-        jujutsu::abandon_revisions(ctx, &[MutationRev::change(id)?])?;
+        let head = trivial_head(ctx, id)?;
+        // Check workspace use before reporting a missing head. A workspace
+        // may have added a descendant, making this an interior revision.
+        if !held_by_any_workspace(ctx, &[id])?.is_empty() {
+            break;
+        }
+        let head = head.with_context(|| format!("revision is no longer a trivial head: {id}"))?;
+        jujutsu::abandon_revisions(ctx, &[MutationRev::change(id)?], Some(&head.commit_id))?;
+        // A guarded abandon of nothing succeeds. Do not walk past a
+        // revision jj kept and try to remove its parent.
+        if !filter_existing_revisions(ctx, &[id])?.is_empty() {
+            break;
+        }
     }
     Ok(())
 }
@@ -879,8 +1135,8 @@ fn find_nontrivial_target(ctx: &RepoContext, starting_revset: &str) -> Result<Ef
             });
         }
 
-        // Trivial content: walk to parent.
-        current_revset = format!("parents({change_id})");
+        // A divergent change has several commits. Follow the one just read.
+        current_revset = format!("parents({commit_id})");
         skipped_trivial_ids.push(change_id);
     }
 
@@ -915,7 +1171,7 @@ pub fn step_head(
     let msg = make_desc(Op::Step, desc);
     // Run without --ignore-working-copy: jj auto-snapshots pending edits
     // into current @ before creating the new child.
-    jujutsu::run_jj_ws_live(ctx, ws, &["new", "--message", &msg])?;
+    jujutsu::run_jj_ws_live_once(ctx, ws, &["new", "--message", &msg])?;
     if let Some(a) = author {
         jujutsu::metaedit_author_in_workspace(ctx, ws, a)?;
     }
@@ -932,20 +1188,21 @@ pub fn make_head(
     ctx: &RepoContext,
     ws: &AssessedWorkspace,
     parent: Option<&MutationRev>,
+    heads: &[(&str, &str)],
     op: Op,
     desc: Option<&str>,
     author: Option<&str>,
 ) -> Result<String> {
-    // `@` is not aliasable; a given parent is exact by type.
-    let parent = parent.map_or("@", MutationRev::as_arg);
+    let current = MutationRev::workspace_head(ws.name());
     let msg = make_desc(op, desc);
-    // Run without --ignore-working-copy: jj auto-snapshots pending edits
-    // into current @ before creating the new revision.
-    jujutsu::run_jj_ws_live(ctx, ws, &["new", "--message", &msg, "--", parent])?;
-    if let Some(a) = author {
-        jujutsu::metaedit_author_in_workspace(ctx, ws, a).context(AfterChange)?;
-    }
-
+    jujutsu::guarded_new(
+        ctx,
+        ws,
+        heads,
+        std::slice::from_ref(parent.unwrap_or(&current)),
+        &msg,
+        author,
+    )?;
     resolve_change_id(ctx, &format!("{}@", ws_at_revset(ws.name()))).context(AfterChange)
 }
 
@@ -963,6 +1220,54 @@ pub(crate) fn after_change(error: &anyhow::Error) -> bool {
     error.downcast_ref::<AfterChange>().is_some()
 }
 
+/// Give the workspace's `@` a description if jj would abandon it when the
+/// workspace is forgotten and it is `head`, the effective head. Returns whether
+/// it did.
+///
+/// That can only be an empty merge: ji walks past every other empty,
+/// undescribed commit. The merge records which lines the user joined, so it is
+/// kept, under the same marker as a merge ji makes. Its change id stays.
+///
+/// Call it only if [`SourceChain::may_lose_head`]. A merge that becomes empty
+/// and undescribed after that read is not described, and jj abandons it.
+pub fn describe_empty_merge(ctx: &RepoContext, ws: &AssessedWorkspace, head: &str) -> Result<bool> {
+    let out = jujutsu::run_jj_read(
+        ctx,
+        &[
+            "log",
+            "--no-graph",
+            "--revision",
+            &ws_head_revset(ws.name()),
+            "--template",
+            TMPL_ID_PARENTS_DISCARDED,
+        ],
+    )?;
+    let record: DiscardRecord = jj_json::json_line(&out, "forgotten workspace head")?;
+    if !record.discarded || record.change_id != head {
+        return Ok(false);
+    }
+    let joined: Vec<&str> = record
+        .parents
+        .iter()
+        .map(|id| &id[..id.len().min(4)])
+        .collect();
+    let msg = make_desc(Op::Merge, Some(&joined.join(" + ")));
+    // The change id cannot reach another commit if `@` moves meanwhile, but a
+    // divergent one does not resolve at all.
+    let head = if record.divergent {
+        MutationRev::workspace_head(ws.name())
+    } else {
+        MutationRev::change(head)?
+    };
+    jujutsu::run_jj_ws_live_once(
+        ctx,
+        ws,
+        &["describe", "--message", &msg, "--", head.as_arg()],
+    )
+    .context("describing the empty merge the workspace is on, so that jj keeps it")?;
+    Ok(true)
+}
+
 /// Move a workspace's `@` onto an existing commit (no new commit created).
 ///
 /// Runs `jj edit <commit>` inside the given workspace. Unlike `make_head`,
@@ -971,48 +1276,119 @@ pub fn edit_workspace_head(
     ctx: &RepoContext,
     ws: &AssessedWorkspace,
     commit: &MutationRev,
+    expected: (&str, &str),
+    verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
-    // Run without --ignore-working-copy: jj auto-snapshots pending edits
-    // into current @ before reassigning working copy.
-    jujutsu::run_jj_ws_live(ctx, ws, &["edit", commit.as_arg()])?;
+    let heads = [expected];
+    let operand = commit.guarded(&heads)?;
+    verify()?;
+    jujutsu::run_jj_ws_live(ctx, ws, &["edit", &operand], verify)
+        .map_err(|e| jujutsu::guard_failure(ctx, &heads, e))?;
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Squash root
+// Squash range
 // ---------------------------------------------------------------------------
 
-/// Resolve the root of the source workspace's unique chain (`lca..src_eff`).
+/// Squash combines the commits in `lca..src_eff`, excluding every other
+/// workspace's working-copy commit and its ancestors.
 ///
-/// One definition, shared by planning and execution: it is both the revision a
-/// squash collapses the chain into and (because a squash preserves that
-/// revision's change id) the surviving revision a close-squash leaves the
-/// source's singular bookmark on.
-///
-/// A concrete method can be forced in any sync state, so an *empty* chain is
-/// reachable: in `InSync` and `TargetOnly` the source effective head **is** the
-/// LCA, `lca..src_eff` is empty, and `roots()` of it selects nothing.
-/// [`resolve_change_id`] rejects multiple revisions but not zero (it returns
-/// an empty string), so without this check a forced squash plans an empty
-/// destination and squashes into nothing. A squash with nothing to squash is a
-/// planning error, raised here before anything mutates.
-pub fn resolve_squash_root(
+/// Planning, preview, and execution use the same range. Two ranges are equal
+/// when their fork point, ordered revisions, and destination match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SquashRange {
+    /// The last common ancestor of source and target it was resolved against.
+    pub lca: String,
+    /// Newest first, as `jj log` lists them. Never empty.
+    pub revisions: Vec<MutationRev>,
+    /// The member the others are folded into. It keeps its change id, so it is
+    /// also where a close leaves the source's singular bookmark.
+    pub destination: MutationRev,
+}
+
+/// Named heads include a second workspace on the source commit. jj
+/// resolves them in the mutation's own view and refuses a vanished name.
+pub(crate) fn workspace_ancestors(
     ctx: &RepoContext,
+    except: Option<&str>,
+) -> Result<Option<String>> {
+    let heads = jujutsu::list_workspace_entries(ctx)?
+        .iter()
+        .filter(|entry| Some(entry.name.as_str()) != except)
+        .map(|entry| ws_head_revset(&entry.name))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Ok((!heads.is_empty()).then(|| format!("::({heads})")))
+}
+
+/// What squashing `source` combines, or `None` if there is nothing: the sync
+/// state is unknown, `src_eff` is the LCA (`InSync` and `TargetOnly`), or other
+/// workspaces use every commit.
+///
+/// What the other workspaces use is closed under ancestry, so the range is
+/// always the top of the chain. The destination is its latest root, unless a
+/// commit outside the range was merged in above that root: folding the merge
+/// into the root would cut that commit off, so the destination is then
+/// `src_eff`, which descends from all of them.
+pub fn find_squash_range(
+    ctx: &RepoContext,
+    source: &str,
     lca: &str,
-    src_effective_head: &str,
-) -> Result<String> {
+    src_eff: &str,
+) -> Result<Option<SquashRange>> {
+    if lca.is_empty() || src_eff.is_empty() || lca == src_eff {
+        return Ok(None);
+    }
+    let mut range = format!("{lca}..{src_eff}");
+    if let Some(held) = workspace_ancestors(ctx, Some(source)).context("resolve squash range")? {
+        range.push_str(" ~ ");
+        range.push_str(&held);
+    }
+    let revisions = mutation_rev::resolve_changes(ctx, &range).context("resolve squash range")?;
+    if revisions.is_empty() {
+        return Ok(None);
+    }
+
+    let own = mutation_rev::union(&revisions);
+    // `src_eff` descends from the root, so it is the one head when selected.
+    let root = format!("latest(roots({own}))");
+    let merged_in = format!("parents({own}) ~ ({own}) ~ ::{root}");
+    let destination = resolve_change_id(
+        ctx,
+        &format!("heads({root} | ({src_eff} & ({merged_in})::))"),
+    )
+    .and_then(|id| MutationRev::change(&id))
+    .context("resolve squash destination")?;
+    Ok(Some(SquashRange {
+        lca: lca.to_string(),
+        revisions,
+        destination,
+    }))
+}
+
+/// [`find_squash_range`] for an operation that needs one.
+///
+/// A concrete method can be forced in any sync state, so an empty range is
+/// reachable. A squash with nothing to squash is a planning error, raised here
+/// before anything mutates.
+pub fn resolve_squash_range(
+    ctx: &RepoContext,
+    source: &str,
+    lca: &str,
+    src_eff: &str,
+) -> Result<SquashRange> {
     anyhow::ensure!(
-        !lca.is_empty() && !src_effective_head.is_empty(),
+        !lca.is_empty() && !src_eff.is_empty(),
         "cannot squash: the sync state between the two workspaces is unknown"
     );
-    let root = resolve_change_id(ctx, &format!("latest(roots({lca}..{src_effective_head}))"))
-        .context("resolve squash root")?;
     anyhow::ensure!(
-        !root.is_empty(),
+        lca != src_eff,
         "cannot squash: the source workspace has no revisions of its own \
          (it is at the last common ancestor of the two workspaces)"
     );
-    Ok(root)
+    find_squash_range(ctx, source, lca, src_eff)?
+        .context("cannot squash: every commit in the source range is shared with another workspace")
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,7 +1411,7 @@ pub fn identify_singular_bookmark(
     ws_name: &str,
 ) -> Result<Option<jujutsu::ResolvedBookmark>> {
     let Some(derived) =
-        hooks::derive_bookmark_from_ws_name(workspace_path_template, repo_name, ws_name)
+        hooks::derive_bookmark_from_ws_name(ctx, workspace_path_template, repo_name, ws_name)
     else {
         return Ok(None);
     };
@@ -1050,9 +1426,9 @@ pub fn identify_singular_bookmark(
 /// re-proves it.
 ///
 /// A target rather than a proven `&Path`, because every filesystem operation
-/// is guarded, not just the call: a function handed an already-proven path
-/// could only check once, at entry, and a directory replaced between two of
-/// its steps would pass.
+/// in [`StateDir`] is guarded, not just the call: a function handed an
+/// already-proven path could only check once, at entry, and a directory replaced
+/// between two of its steps would pass.
 pub enum JiDir<'a> {
     /// The anchored repository's default workspace.
     Repo(&'a RepoContext),
@@ -1064,62 +1440,53 @@ pub enum JiDir<'a> {
 }
 
 impl<'a> JiDir<'a> {
-    /// Re-prove and hand back the directory. Called before every filesystem
-    /// operation below.
-    fn prove(&self) -> Result<&'a Path> {
+    const NOT_OURS: &'static str = "the directory is no longer this repository's";
+
+    /// The workspace's directory, unproven. For messages only.
+    pub(crate) fn root(&self) -> &'a Path {
         match *self {
-            Self::Repo(ctx) => {
-                ctx.ensure_current()?;
-                Ok(ctx.root())
-            }
-            Self::Workspace(ctx, ws) => {
-                ctx.ensure_workspace(ws)?;
-                Ok(ws.root())
-            }
-            Self::CurrentWorkspace(ctx) => ctx.ensure_current_workspace(),
+            Self::Repo(ctx) => ctx.root(),
+            Self::Workspace(_, ws) => ws.root(),
+            Self::CurrentWorkspace(ctx) => ctx.current_workspace_root(),
         }
+    }
+
+    /// Re-prove the workspace. Called before every filesystem operation in
+    /// [`StateDir`].
+    pub(crate) fn prove(&self) -> Result<()> {
+        match *self {
+            Self::Repo(ctx) => ctx.ensure_current(),
+            Self::Workspace(ctx, ws) => ctx.ensure_workspace(ws),
+            Self::CurrentWorkspace(ctx) => ctx.ensure_current_workspace().map(drop),
+        }
+        .context(Self::NOT_OURS)
+    }
+
+    /// Re-prove the workspace and open its directory.
+    pub(crate) fn open_root(&self) -> Result<std::os::fd::OwnedFd> {
+        let opened = match *self {
+            Self::Repo(ctx) => ctx.open_root(),
+            Self::Workspace(ctx, ws) => ctx.open_workspace_root(ws),
+            Self::CurrentWorkspace(ctx) => ctx.open_current_workspace(),
+        };
+        opened.map_err(|e| {
+            if is_identity_refusal(&e) {
+                e.context(Self::NOT_OURS)
+            } else {
+                e
+            }
+        })
     }
 }
 
 /// Ensure the `.ji` per-workspace directory exists with a `.gitignore`, and
 /// return the `.ji` path.
 ///
-/// The `.ji` dir holds ji's per-workspace state (logs, diffs, etc.) and is
-/// excluded from VCS via an inner `.gitignore`.
-///
-/// There is no bare-path form, not even a private one: a pathname alone does
-/// not identify a repository, and any unguarded writer would bypass this choke
-/// point.
-///
-/// The directory is re-proved before the `create_dir_all`, before the
-/// `.gitignore` exclusive create (`create_new`, which is the probe and the
-/// creation in one call), and before the write through the new handle: a
-/// descriptor proves the object, not that it is still inside this
-/// repository. The `stat`-level checks are cheap next to the syscalls they
-/// bracket.
+/// The path is for reading and for messages. ji's own files go through
+/// [`StateDir`], which refuses a symlinked `.ji` and one that is itself a
+/// checkout.
 pub fn ensure_ji_dir(target: JiDir<'_>) -> Result<PathBuf> {
-    const IDENTITY_CONTEXT: &str = "the directory is no longer this repository's";
-    let ji_dir = target.prove().context(IDENTITY_CONTEXT)?.join(".ji");
-    std::fs::create_dir_all(&ji_dir).context("failed to create .ji directory")?;
-
-    let gitignore = ji_dir.join(".gitignore");
-    target.prove().context(IDENTITY_CONTEXT)?;
-    // `create_new` makes the existence check and the creation one operation.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&gitignore)
-    {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            target.prove().context(IDENTITY_CONTEXT)?;
-            file.write_all(b"/*\n")
-                .context("failed to write .ji/.gitignore")?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).context("failed to create .ji/.gitignore"),
-    }
-    Ok(ji_dir)
+    Ok(StateDir::open(&target)?.path().to_path_buf())
 }
 
 #[cfg(test)]
@@ -1140,7 +1507,7 @@ mod tests {
         let error = parse_change_ids(&format!("{record}\n{extra}"), "test").unwrap_err();
         assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
 
-        let head = serde_json::json!({"change_id": id, "empty": true, "merge": false, "description": "a\n\u{1e}\u{1f}description"});
+        let head = serde_json::json!({"change_id": id, "commit_id": "0".repeat(40), "empty": true, "merge": false, "description": "a\n\u{1e}\u{1f}description"});
         assert_eq!(
             parse_head_record(&head.to_string(), "test")
                 .unwrap()
@@ -1244,6 +1611,26 @@ mod tests {
 
     fn cid(seed: char) -> String {
         seed.to_string().repeat(32)
+    }
+
+    #[test]
+    fn same_content_ignores_rewritten_commit_ids_but_preserves_order_and_description() {
+        let head = |change, commit: char, description: &str| WalkRecord {
+            change_id: cid(change),
+            commit_id: commit.to_string().repeat(40),
+            empty: true,
+            parents: 1,
+            description: description.to_string(),
+        };
+        let original = [head('k', 'a', "wip"), head('l', 'b', "")];
+        let mut rewritten = [head('k', 'c', "wip"), head('l', 'd', "")];
+        assert!(same_content(&original, &rewritten));
+        assert!(!same_content(&original, &rewritten[..1]));
+        rewritten.reverse();
+        assert!(!same_content(&original, &rewritten));
+        rewritten.reverse();
+        rewritten[0].description.push('\n');
+        assert!(!same_content(&original, &rewritten));
     }
 
     #[test]
@@ -1419,6 +1806,45 @@ mod tests {
     }
 
     #[test]
+    fn survivors_are_split_strictly() {
+        let (k, l, m) = (cid('k'), cid('l'), cid('m'));
+        let row =
+            |id: &str, held: bool| serde_json::json!({"change_id": id, "held": held}).to_string();
+        let requested = [k.as_str(), l.as_str(), m.as_str()];
+        // jj's order is not the requested one, and `m` is gone.
+        assert_eq!(
+            parse_survivors(
+                &format!("{}\n{}", row(&l, true), row(&k, false)),
+                &requested
+            )
+            .unwrap(),
+            Survivors {
+                free: vec![&k],
+                held: vec![&l],
+            }
+        );
+        assert_eq!(
+            parse_survivors("", &requested).unwrap(),
+            Survivors::default()
+        );
+        for (raw, guard) in [
+            (
+                format!("{}\n{}", row(&k, false), row(&k, true)),
+                "more than once",
+            ),
+            (row(&cid('n'), false), "not among"),
+            (serde_json::json!({"change_id": k}).to_string(), "held"),
+            (
+                serde_json::json!({"change_id": k, "held": "false"}).to_string(),
+                "boolean",
+            ),
+        ] {
+            let error = parse_survivors(&raw, &requested).unwrap_err();
+            assert!(format!("{error:#}").contains(guard), "{error:#}");
+        }
+    }
+
+    #[test]
     fn malformed_safety_output_is_an_error_rather_than_safe() {
         let good =
             serde_json::json!({"change_id": cid('k'), "has_bookmarks": false, "description": ""});
@@ -1507,7 +1933,7 @@ mod tests {
 
     #[test]
     fn malformed_head_data_produces_no_executable_fallback() {
-        let good = serde_json::json!({"change_id": cid('k'), "empty": true, "merge": false, "description": "d"});
+        let good = serde_json::json!({"change_id": cid('k'), "commit_id": "0".repeat(40), "empty": true, "merge": false, "description": "d"});
         assert!(parse_head_record(&good.to_string(), "test").is_ok());
         let error = parse_head_record(&format!("{good}\n{good}"), "test").unwrap_err();
         assert!(error.to_string().contains("exactly one"), "{error:#}");
@@ -1526,6 +1952,24 @@ mod tests {
         missing.as_object_mut().unwrap().remove("description");
         let error = parse_head_record(&missing.to_string(), "test").unwrap_err();
         assert!(format!("{error:#}").contains("missing field"), "{error:#}");
+    }
+
+    #[test]
+    fn discard_record_rejects_a_malformed_parent_change_id() {
+        // Byte four is inside the second parent's multibyte character.
+        let record = serde_json::json!({
+            "change_id": cid('k'),
+            "parents": [cid('l'), "mmménnn"],
+            "divergent": false,
+            "discarded": true,
+        });
+        let error =
+            jj_json::json_line::<DiscardRecord>(&record.to_string(), "forgotten workspace head")
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid change id"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -1557,7 +2001,7 @@ mod tests {
             ),
             (
                 TMPL_ID_EMPTY_MERGE_DESC,
-                r#"json({"change_id" => change_id, "empty" => empty, "merge" => parents.len() > 1, "description" => description}) ++ "\n""#,
+                r#"json({"change_id" => change_id, "commit_id" => commit_id, "empty" => empty, "merge" => parents.len() > 1, "description" => description}) ++ "\n""#,
             ),
             (
                 TMPL_ID_BOOKMARKS_DESC,
@@ -1566,6 +2010,14 @@ mod tests {
             (
                 TMPL_ID_EMPTY,
                 r#"json({"change_id" => change_id, "empty" => empty}) ++ "\n""#,
+            ),
+            (
+                TMPL_ID_HELD,
+                r#"json({"change_id" => change_id, "held" => self.contained_in("::working_copies()")}) ++ "\n""#,
+            ),
+            (
+                TMPL_ID_PARENTS_DISCARDED,
+                r#"json({"change_id" => change_id, "parents" => parents.map(|c| c.change_id()), "divergent" => self.divergent(), "discarded" => empty && description.len() == 0 && working_copies.len() < 2 && self.contained_in("visible_heads() ~ bookmarks() ~ tags()")}) ++ "\n""#,
             ),
             (TMPL_EMPTY, r#"json({"empty" => empty}) ++ "\n""#),
             (
@@ -1691,10 +2143,15 @@ mod tests {
         );
         env.jj(&feature, &["describe", "--message", hostile]);
         let feature_id = resolve_change_id(&ctx, "feature@").unwrap();
+        let chains = jujutsu::workspace_chains(&ctx).unwrap();
+        let (_, chain) = chains.iter().find(|(name, _)| name == "feature").unwrap();
+        let ids: Vec<&str> = chain.iter().map(|r| r.change_id.as_str()).collect();
+        assert_eq!(ids, [&feature_id]);
         assert_eq!(
-            workspace_unique_change_ids(&ctx, "feature").unwrap(),
-            [feature_id]
+            held_by_any_workspace(&ctx, &[&feature_id, &"k".repeat(32)]).unwrap(),
+            HashSet::from([feature_id])
         );
+        assert_eq!(held_by_any_workspace(&ctx, &[]).unwrap(), HashSet::new());
     }
 
     #[test]

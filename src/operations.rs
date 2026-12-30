@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::commands::create::{CreateInput, input_refusal};
+use crate::commands::create::{CreateInput, ensure_contained, input_refusal};
 use crate::mutation_rev::{self, MutationRev};
 use crate::workspace_link::{AssessedWorkspace, RepoContext};
 use crate::{jj_utils, jj_utils::WorkspaceHeadInfo, jujutsu};
@@ -88,13 +88,19 @@ impl Recovery {
         Self(std::cell::OnceCell::from(heads.clone()))
     }
 
+    /// Only a single, proven pre-mutation head can be a history entry.
+    pub(crate) fn undo_start(&self) -> Option<jujutsu::OpHeadId> {
+        self.0.get().and_then(jujutsu::OpHeads::single).cloned()
+    }
+
     fn hint(&self) -> String {
         match self.0.get().and_then(jujutsu::OpHeads::single) {
             Some(op) => format!(
-                " (to return to before this command: jj op restore {})",
+                " (jj op restore {} undoes this command and later changes, \
+                 including saved file edits)",
                 &op.as_str()[..12]
             ),
-            None => " (see jj op log to recover)".into(),
+            None => " (see jj op log to recover)".to_string(),
         }
     }
 
@@ -104,17 +110,29 @@ impl Recovery {
     }
 }
 
-/// Omit recovery advice only for a first-call refusal before dispatch, with no
-/// earlier operation change. Protective snapshots and stale repairs do not count;
-/// dispatched failures and failures after a compound helper changed state do.
+/// Whether jj refused because a workspace is no longer where it was planned to be.
+fn workspace_moved(error: &anyhow::Error) -> bool {
+    error.is::<jujutsu::ChangedHead>()
+        || error
+            .downcast_ref::<jujutsu::JjCommandError>()
+            .is_some_and(jujutsu::JjCommandError::empty_operand)
+}
+
+/// Omit recovery advice if an identity check blocked the first call before
+/// dispatch or if a workspace moved. Retry from the workspace's current
+/// position even after a completed squash. A restore would undo the move.
+///
+/// Protective snapshots and stale repairs don't count as earlier changes.
+/// A failure after dispatch or partway through a mutation can require recovery.
 fn step_failed<'r>(
     step: &'static str,
     earlier_change: bool,
     recovery: &'r Recovery,
 ) -> impl FnOnce(anyhow::Error) -> anyhow::Error + 'r {
     move |error| {
-        let refused = crate::workspace_link::is_identity_refusal(&error);
-        let hint = if !earlier_change && refused && !jj_utils::after_change(&error) {
+        let refused = workspace_moved(&error)
+            || (!earlier_change && crate::workspace_link::is_identity_refusal(&error));
+        let hint = if refused && !jj_utils::after_change(&error) {
             String::new()
         } else {
             recovery.hint()
@@ -123,18 +141,36 @@ fn step_failed<'r>(
     }
 }
 
-/// Resolve staleness and forget a workspace.
+/// Settle the source before deciding what can be abandoned. Anchor the
+/// source proof before the checks, so a rewrite during them counts too.
+pub(crate) fn forget_for_abandon<'a>(
+    ctx: &RepoContext,
+    ws: &'a AssessedWorkspace,
+    advisories: &LateAdvisories,
+    recovery: &Recovery,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Forgotten<'a>> {
+    settle_workspace(ctx, ws)?;
+    let settled = jujutsu::require_single_op_head(ctx).context("forget failed")?;
+    let head = jj_utils::resolve_workspace_head_info(ctx, ws.name())?;
+    let chain = jj_utils::SourceChain::read(ctx, ws.name(), &head, settled)?
+        .context("source changed before abandon; please retry")?;
+    check()?;
+    recovery.arm(ctx).context("forget failed")?;
+    let forgotten = Forgotten::before_forget(ws);
+    let warnings = jujutsu::workspace_forget_snapshotted(ctx, ws)
+        .map_err(step_failed("forget", false, recovery))?;
+    advisories.jj_warnings(warnings);
+    forgotten.verify_source(&chain, "abandon", true)?;
+    Ok(forgotten)
+}
+
+/// Resolve staleness and snapshot pending edits before forgetting the workspace.
 ///
-/// Resolves working-copy staleness first so the snapshot can capture pending
-/// edits, then forgets the workspace.
 /// The staleness classification propagates: a `jj workspace forget` follows,
 /// and forgetting a workspace whose staleness could not be established would
 /// discard whatever the repair was there to capture.
-pub(crate) fn forget_workspace(
-    ctx: &RepoContext,
-    ws: &AssessedWorkspace,
-    recovery: &Recovery,
-) -> Result<Vec<String>> {
+fn settle_workspace(ctx: &RepoContext, ws: &AssessedWorkspace) -> Result<()> {
     if jujutsu::is_workspace_stale(ctx, ws).with_context(|| {
         format!(
             "checking whether workspace {} is stale before forgetting it",
@@ -144,9 +180,152 @@ pub(crate) fn forget_workspace(
     {
         let _ = jujutsu::update_workspace_stale(ctx, ws);
     }
-    jujutsu::snapshot_ws(ctx, ws).context("forget failed")?;
+    jujutsu::snapshot_ws(ctx, ws).context("forget failed")
+}
+
+/// The source of a close, forgotten.
+pub(crate) struct Forgotten<'a> {
+    ws: &'a AssessedWorkspace,
+    /// Whether `jj workspace forget` unlinks a Git worktree. Use jj's test
+    /// (jj 0.48.0, `lib/src/git.rs:2065-2068`).
+    was_git_worktree: bool,
+    /// The empty merge ji described to keep it, if any.
+    described: Option<&'a str>,
+    squashed: bool,
+}
+
+impl<'a> Forgotten<'a> {
+    fn before_forget(ws: &'a AssessedWorkspace) -> Self {
+        Self {
+            ws,
+            was_git_worktree: ws.root().join(".git").is_file(),
+            described: None,
+            squashed: false,
+        }
+    }
+
+    fn verify_source(
+        &self,
+        chain: &jj_utils::SourceChain<'_>,
+        step: &'static str,
+        abandon: bool,
+    ) -> Result<()> {
+        chain
+        .changed_since(abandon)
+        .context("checking whether the workspace gained work before it was forgotten")
+        .and_then(|changed| {
+            anyhow::ensure!(
+                !changed,
+                "the workspace moved or gained work before it was forgotten, after this close was \
+                 planned"
+            );
+            Ok(())
+        })
+        .map_err(self.step_failed(step))
+    }
+
+    /// The command that brings back the Git worktree, which no jj operation
+    /// does, as the end of a list of commands.
+    fn then_relink(&self) -> String {
+        if self.was_git_worktree {
+            format!(
+                ", then `jj git colocation enable` in {}",
+                crate::approvals::render_path(self.ws.root())
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    /// A failed checkout can follow a committed operation. Only a check or
+    /// a known refusal lets us recommend reverting specific operations.
+    pub(crate) fn step_failed(
+        &self,
+        step: &'static str,
+    ) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+        move |error| {
+            let failed = error
+                .downcast_ref::<jujutsu::JjCommandError>()
+                .is_some_and(|e| {
+                    e.close_mutation
+                        && !e.empty_operand()
+                        && !e.primary_diagnostic().is_some_and(is_revset_refusal)
+                });
+            let described = self.described.map_or_else(String::new, |merge| {
+                format!("; ji had also {}", described_merge(merge))
+            });
+            let advice = if failed || jj_utils::after_change(&error) {
+                "jj may have recorded the step before it failed. Check `jj op log` before deciding what to revert"
+            } else if self.squashed {
+                "ji squashed the source revisions. Use the IDs from `jj op log` to revert both operations newest first. Run `jj op revert <operation>` for the squash, then again for `forget workspace`"
+            } else {
+                "the close stopped before changing anything else. To restore the registration and keep intervening work, run `jj op revert <operation>` with the id of the `forget workspace` operation in `jj op log`"
+            };
+            error.context(format!(
+                "{step} failed: workspace {} was forgotten{described} ({advice}{})",
+                crate::approvals::render_line(self.ws.name()),
+                self.then_relink(),
+            ))
+        }
+    }
+}
+
+fn described_merge(merge: &str) -> String {
+    format!("described the empty merge {merge}, so that jj would keep it")
+}
+
+/// Forget the source of a close that still uses its effective head in `step`,
+/// proving that the source had no other work.
+///
+/// jj abandons an empty, undescribed `@` along with its workspace. If that is
+/// the effective head, ji describes it first ([`jj_utils::describe_empty_merge`]).
+///
+/// The source can gain work after the last freshness check. Check for new
+/// work before running `jj workspace forget`, then inspect the operation log
+/// for changes made while that command ran.
+///
+/// ji runs `jj workspace forget` without a snapshot. Minimize the gap after
+/// [`settle_workspace`] because edits saved in that interval stay on disk
+/// without being recorded in jj.
+///
+/// `recovery` is armed when this returns.
+pub(crate) fn forget_source<'a>(
+    ctx: &RepoContext,
+    src: WsRef<'a>,
+    step: &'static str,
+    advisories: &LateAdvisories,
+    recovery: &Recovery,
+) -> Result<Forgotten<'a>> {
+    let mut forgotten = Forgotten::before_forget(src.ws);
+    settle_workspace(ctx, src.ws)?;
+    let settled = jujutsu::require_single_op_head(ctx).context("forget failed")?;
+    let chain = jj_utils::SourceChain::read(ctx, src.name(), src.info, settled)
+        .context("forget failed")?
+        .with_context(|| {
+            format!(
+                "workspace {} changed since this close was planned; please retry",
+                crate::approvals::render_line(src.name())
+            )
+        })?;
     recovery.arm(ctx).context("forget failed")?;
-    jujutsu::workspace_forget_snapshotted(ctx, ws).map_err(step_failed("forget", false, recovery))
+    if chain.may_lose_head()
+        && jj_utils::describe_empty_merge(ctx, src.ws, &src.info.effective_head)
+            .map_err(step_failed("forget", false, recovery))?
+    {
+        forgotten.described = Some(&src.info.effective_head);
+    }
+    let warnings =
+        jujutsu::workspace_forget_snapshotted(ctx, src.ws).map_err(|e| {
+            match forgotten.described {
+                Some(merge) => step_failed("forget", true, recovery)(
+                    e.context(format!("ji had already {}", described_merge(merge))),
+                ),
+                None => step_failed("forget", false, recovery)(e),
+            }
+        })?;
+    advisories.jj_warnings(warnings);
+    forgotten.verify_source(&chain, step, false)?;
+    Ok(forgotten)
 }
 
 /// Advisories that must outlive a later failed step of a compound operation.
@@ -184,41 +363,44 @@ pub(crate) fn merge_detail(name1: &str, id1: &str, name2: &str, id2: &str) -> St
 
 /// The revisions a squash will fold, with their descriptions, for the message.
 ///
-/// Fetched by the caller rather than here so each fetches at the point that is
-/// safe for it: `squash_close` must do it before `forget_workspace`, since a
-/// failure after that would strand the source unregistered, while `squash` has
-/// mutated nothing yet and can simply propagate.
-pub(crate) fn chain_descriptions(
+/// Fetched by the caller rather than in [`squash_chain`] so each fetches at the
+/// point that is safe for it: `squash_close` must do it before
+/// `forget_source`, since a failure after that would strand the source
+/// unregistered, while `squash` has mutated nothing yet and can simply
+/// propagate.
+fn chain_descriptions(
     ctx: &RepoContext,
-    lca: &str,
-    src_eff: &str,
+    range: &jj_utils::SquashRange,
 ) -> Result<Vec<(String, String)>> {
-    jujutsu::revision_descriptions(ctx, &format!("{lca}..{src_eff}"))
+    jujutsu::revision_descriptions(ctx, &mutation_rev::union(&range.revisions))
         .context("fetch revision descriptions")
 }
 
-/// Squash a workspace's unique revision chain into a single commit.
+/// Squash `range` into its destination, with a numbered description built from
+/// `full_descs`.
 ///
-/// Resolves the squash target (root of `lca..src_eff`), builds a numbered
-/// description from `full_descs`, and squashes the chain. Returns the
-/// change-id of the squash target for the caller's subsequent merge.
+/// `range` was resolved earlier, so it is checked again right before the
+/// squash. A commit inserted since would otherwise be left out of the merge.
+/// `jj squash` is a separate process, so a change between the check and the
+/// squash is not seen.
+///
+/// `forgotten` is the source of a close. A transfer has none, and has changed
+/// nothing yet.
 fn squash_chain(
     ctx: &RepoContext,
     src: WsRef<'_>,
     tgt: WsRef<'_>,
-    lca: &str,
-    full_descs: Vec<(String, String)>,
-    earlier_change: bool,
+    range: &jj_utils::SquashRange,
+    full_descs: &[(String, String)],
+    forgotten: Option<&Forgotten<'_>>,
     recovery: &Recovery,
-) -> Result<String> {
-    let (src_name, src_eff) = (src.name(), &src.info.effective_head);
-    let (tgt_name, tgt_eff) = (tgt.name(), &tgt.info.effective_head);
-    let unique_chain = format!("{lca}..{src_eff}");
-    // Same derivation planning uses, so the bookmark plan's surviving squash
-    // root and the revision actually squashed into cannot drift apart.
-    let squash_target = jj_utils::resolve_squash_root(ctx, lca, src_eff)?;
-
-    let detail = merge_detail(src_name, src_eff, tgt_name, tgt_eff);
+) -> Result<()> {
+    let detail = merge_detail(
+        src.name(),
+        &src.info.effective_head,
+        tgt.name(),
+        &tgt.info.effective_head,
+    );
     let mut squash_msg = jj_utils::make_desc(jj_utils::Op::Squash, Some(&detail));
     let total = full_descs.len();
     for (i, (change_id, desc)) in full_descs.iter().rev().enumerate() {
@@ -232,18 +414,68 @@ fn squash_chain(
         );
     }
 
-    // Exact operands, resolved before the recovery point by an isolated read.
-    let (from, into) = mutation_rev::resolve_changes(ctx, &unique_chain)
-        .and_then(|from| Ok((from, MutationRev::change(&squash_target)?)))
-        .map_err(step_failed("squash", earlier_change, recovery))?;
-    recovery.arm(ctx)?;
-    jujutsu::squash_into(ctx, &from, &into, &squash_msg).map_err(step_failed(
-        "squash",
-        earlier_change,
-        recovery,
-    ))?;
+    if let Some(forgotten) = forgotten {
+        ensure_range_unused(ctx, range)
+            .and_then(|()| ensure_range_current(ctx, src, range))
+            .map_err(forgotten.step_failed("squash"))?;
+    } else {
+        ensure_range_current(ctx, src, range)?;
+        recovery.arm(ctx)?;
+    }
+    jujutsu::squash_into(
+        ctx,
+        &range.revisions,
+        &range.destination,
+        &squash_msg,
+        forgotten
+            .is_none()
+            .then_some((src.name(), &src.info.actual_commit)),
+    )
+    .map_err(|e| {
+        let selected_nothing = e
+            .downcast_ref::<jujutsu::JjCommandError>()
+            .is_some_and(jujutsu::JjCommandError::empty_operand);
+        let e = if selected_nothing {
+            e.context(RANGE_CHANGED)
+        } else {
+            e
+        };
+        match forgotten {
+            Some(forgotten) => forgotten.step_failed("squash")(e),
+            None => step_failed("squash", false, recovery)(e),
+        }
+    })?;
+    Ok(())
+}
 
-    Ok(squash_target)
+const RANGE_CHANGED: &str = "the commits to squash changed, or another workspace did; please retry";
+
+/// Fail if resolving what a squash of `src` combines no longer gives `range`.
+fn ensure_range_current(
+    ctx: &RepoContext,
+    src: WsRef<'_>,
+    range: &jj_utils::SquashRange,
+) -> Result<()> {
+    let live =
+        jj_utils::resolve_squash_range(ctx, src.name(), &range.lca, &src.info.effective_head)?;
+    anyhow::ensure!(live == *range, RANGE_CHANGED);
+    Ok(())
+}
+
+/// Fail if a workspace now uses any commit in `range`. The source has
+/// already been forgotten, so another workspace may have moved since
+/// planning, or someone may have registered the source again.
+fn ensure_range_unused(ctx: &RepoContext, range: &jj_utils::SquashRange) -> Result<()> {
+    let ids: Vec<&str> = range.revisions.iter().map(MutationRev::as_arg).collect();
+    let held = jj_utils::survivors(ctx, &ids)
+        .context("checking whether another workspace uses the commits to squash")?
+        .held;
+    anyhow::ensure!(
+        held.is_empty(),
+        "a workspace now depends on {}",
+        held.join(", "),
+    );
+    Ok(())
 }
 
 /// Step a workspace forward, reporting a failure as a post-operation error.
@@ -266,17 +498,13 @@ fn step_or_post_error(
 /// Returns warnings from cleanup failures; bookmarked heads are retained for
 /// the command layer to handle according to its bookmark policy.
 fn find_abandon_trivial_heads(ctx: &RepoContext, workspaces: &[&WorkspaceHeadInfo]) -> Vec<String> {
-    let ids: Vec<&str> = workspaces
+    // A bookmark or another workspace stops cleanup of just its own chain.
+    workspaces
         .iter()
         .filter_map(|ws| ws.trivial_id.as_deref())
-        .collect();
-    if ids.is_empty() {
-        return Vec::new();
-    }
-    match jj_utils::abandon_trivial_heads(ctx, &ids) {
-        Ok(()) => Vec::new(),
-        Err(e) => vec![format!("{e:#}")],
-    }
+        .filter_map(|id| jj_utils::abandon_trivial_heads(ctx, &[id]).err())
+        .map(|e| format!("{e:#}"))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -300,12 +528,13 @@ pub enum SourceProgress {
         /// the mandatory snapshot, so it names the revision that already
         /// holds the user's pending edits.
         restore_commit: String,
-        /// The step's stable change id, or `None` when the read-back failed.
-        step_change: Option<String>,
+        /// The exact step, or `None` when the read-back failed.
+        step: Option<jujutsu::WorkspaceHeadRecord>,
     },
 }
 
-/// Create a new workspace branching from `branch_rev`.
+/// Create a new workspace branching from `branch_rev`, a revset evaluated in
+/// `entry_ws`. Only `source_ws` is ever stepped.
 ///
 /// 1. If `branch_rev` is not a graph head, branch directly from it.
 /// 2. If it is a head but trivial (empty WIP), branch from its parent.
@@ -317,26 +546,51 @@ pub enum SourceProgress {
 /// jj's view maps workspace names to commits many-to-one, and `jj workspace
 /// add` always creates a fresh child regardless.
 ///
+/// `contained_in` is the workspace `new_ws_path` must be inside, for nested
+/// creation. It is checked again after the revision is resolved, because that
+/// takes several jj processes, during which a directory on the way can be moved.
+///
+/// On success, return the point before the first change (step or add).
 /// Returns what it did to the source *alongside* the result, not inside it: a
 /// failed `jj workspace add` in case 3 leaves the source already stepped
 /// forward, and a caller that only learns about the error cannot put it back.
+#[allow(clippy::too_many_arguments)]
 pub fn create_workspace(
     ctx: &RepoContext,
+    entry_ws: &AssessedWorkspace,
     source_ws: &AssessedWorkspace,
     branch_rev: &str,
     new_ws_path: &crate::workspace_link::RetainedDir,
     msg: &str,
     author: Option<&str>,
-) -> (SourceProgress, Result<()>) {
+    contained_in: Option<&AssessedWorkspace>,
+) -> (SourceProgress, Result<Option<jujutsu::OpHeadId>>) {
     let mut progress = SourceProgress::NotProgressed;
-    let junction = match resolve_junction(ctx, source_ws, branch_rev, author, &mut progress) {
+    let recovery = Recovery::default();
+    let junction = match resolve_junction(
+        ctx,
+        entry_ws,
+        source_ws,
+        branch_rev,
+        author,
+        &mut progress,
+        &recovery,
+    ) {
         Ok(junction) => junction,
         Err(e) => return (progress, Err(e)),
     };
+    if let Some(workspace) = contained_in
+        && let Err(e) = ensure_contained(workspace, new_ws_path.operational_path())
+    {
+        return (progress, Err(e));
+    }
 
-    let added = jujutsu::create_workspace(ctx, new_ws_path, &junction, msg)
+    let added = recovery
+        .arm(ctx)
+        .and_then(|()| jujutsu::create_workspace(ctx, new_ws_path, &junction, msg))
         .map_err(workspace_add_refusal)
-        .context("jj workspace add failed");
+        .context("jj workspace add failed")
+        .map(|()| recovery.undo_start());
     (progress, added)
 }
 
@@ -411,19 +665,22 @@ fn is_revset_refusal(diagnostic: &str) -> bool {
             .any(|(prefix, suffix)| matches_template(diagnostic, prefix, suffix))
 }
 
-/// Resolve the revision the new workspace branches from, stepping the source
-/// forward when it is a head with real work (case 3) and recording that in
-/// `progress` as it happens.
+/// Resolve the revision the new workspace branches from, evaluating the user's
+/// revset in `entry_ws`. Steps the source forward when that revision is a head
+/// with real work (case 3), and records it in `progress` as it happens.
 fn resolve_junction(
     ctx: &RepoContext,
+    entry_ws: &AssessedWorkspace,
     source_ws: &AssessedWorkspace,
     branch_rev: &str,
     author: Option<&str>,
     progress: &mut SourceProgress,
+    recovery: &Recovery,
 ) -> Result<String> {
     // The user's revset, resolved once under their config; ji's own reads
     // below use the exact id.
-    let branch = jujutsu::resolve_user_revision(ctx, branch_rev).map_err(revision_refusal)?;
+    let branch =
+        jujutsu::resolve_user_revision(ctx, entry_ws, branch_rev).map_err(revision_refusal)?;
     let branch_rev = branch.as_str();
     if !jj_utils::is_head(ctx, branch_rev).context("check if branch revision is a head")? {
         // Interior revision: branch directly.
@@ -447,11 +704,12 @@ fn resolve_junction(
     let restore_commit = jujutsu::workspace_head_commit_id(ctx, source_ws)
         .context("record the source workspace's current revision before stepping it forward")?;
     let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
+    recovery.arm(ctx)?;
     let stepped = jujutsu::progress_workspace(ctx, source_ws, &step_msg, author)
         .context("step source workspace forward")?;
     *progress = SourceProgress::Progressed {
         restore_commit,
-        step_change: stepped.step_change,
+        step: stepped.step,
     };
     if let Some(e) = stepped.after_new {
         return Err(e).context("step source workspace forward");
@@ -537,7 +795,7 @@ pub fn sync(
                 );
             }
         }
-        let outcome = fast_forward(ctx, tgt, src.name(), src_head, author, recovery)?;
+        let outcome = fast_forward(ctx, tgt, src.name(), src.info, author, recovery)?;
         let post_errors = step_or_post_error(ctx, src, author);
         return Ok(SyncOutcome::Done {
             warnings: outcome.warnings,
@@ -560,7 +818,7 @@ pub fn sync(
                 );
             }
         }
-        let outcome = fast_forward(ctx, src, tgt.name(), tgt_head, author, recovery)?;
+        let outcome = fast_forward(ctx, src, tgt.name(), tgt.info, author, recovery)?;
         let post_errors = step_or_post_error(ctx, tgt, author);
         return Ok(SyncOutcome::Done {
             warnings: outcome.warnings,
@@ -587,10 +845,11 @@ pub fn fast_forward(
     ctx: &RepoContext,
     behind: WsRef<'_>,
     ahead_name: &str,
-    ahead_head: &str,
+    ahead: &WorkspaceHeadInfo,
     author: Option<&str>,
     recovery: &Recovery,
 ) -> Result<OperationOutcome> {
+    let ahead_head = &ahead.effective_head;
     // 1. Create FF revision: moves behind's @ to a new revision on ahead_head.
     let detail = format!(
         "{behind_name}@ to {ahead_name}@{ahead_head}",
@@ -601,6 +860,10 @@ pub fn fast_forward(
         ctx,
         behind.ws,
         Some(&MutationRev::change(ahead_head)?),
+        &[
+            (behind.name(), &behind.info.actual_commit),
+            (ahead_name, &ahead.actual_commit),
+        ],
         jj_utils::Op::FastForward,
         Some(&detail),
         author,
@@ -612,6 +875,36 @@ pub fn fast_forward(
         ctx,
         &[behind.info],
     )))
+}
+
+/// The source is already on the merge. The target must still be on its planned commit.
+///
+/// Returns a warning if the source was stepped but its step could not be named
+/// or given its author.
+fn step_after_merge(
+    ctx: &RepoContext,
+    src: WsRef<'_>,
+    tgt: WsRef<'_>,
+    merge_id: &str,
+    author: Option<&str>,
+) -> Result<Vec<String>> {
+    let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
+    let stepped = jujutsu::progress_workspace(ctx, src.ws, &step_msg, author)
+        .with_context(|| format!("step {}", src.name()))?;
+    jujutsu::guarded_new(
+        ctx,
+        tgt.ws,
+        &[(tgt.name(), &tgt.info.actual_commit)],
+        &[MutationRev::change(merge_id)?],
+        &step_msg,
+        author,
+    )
+    .with_context(|| format!("step {}", tgt.name()))?;
+    Ok(stepped
+        .after_new
+        .map(|e| format!("step {}: {e:#}", src.name()))
+        .into_iter()
+        .collect())
 }
 
 /// Merge two workspaces using pre-computed effective heads.
@@ -627,10 +920,6 @@ pub fn merge(
     let src_eff = &src.info.effective_head;
     let tgt_eff = &tgt.info.effective_head;
 
-    // Snapshot target before mutating (source is handled by new_merge's
-    // auto-snapshot, which runs without --ignore-working-copy).
-    jujutsu::snapshot_ws(ctx, tgt.ws)?;
-
     // 1. Create merge with effective heads as parents.
     let detail = merge_detail(src.name(), src_eff, tgt.name(), tgt_eff);
     let merge_msg = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
@@ -638,6 +927,8 @@ pub fn merge(
     let merge_id = jujutsu::new_merge(
         ctx,
         src.ws,
+        src.info,
+        Some((tgt.ws, tgt.info)),
         &[MutationRev::change(src_eff)?, MutationRev::change(tgt_eff)?],
         &merge_msg,
         author,
@@ -645,29 +936,19 @@ pub fn merge(
     .map_err(step_failed("merge", false, recovery))?;
 
     // 2. Step both workspaces forward from the merge.
-    let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
-    jujutsu::progress_workspace(ctx, src.ws, &step_msg, author)
-        .with_context(|| format!("step {}", src.name()))?;
-    jujutsu::new_on_in_workspace(
-        ctx,
-        tgt.ws,
-        &MutationRev::change(&merge_id)?,
-        &step_msg,
-        author,
-    )
-    .with_context(|| format!("step {}", tgt.name()))?;
+    let mut warnings = step_after_merge(ctx, src, tgt, &merge_id, author)?;
 
     // 3. Abandon trivial heads (non-critical cleanup).
-    let warnings = find_abandon_trivial_heads(ctx, &[src.info, tgt.info]);
+    warnings.extend(find_abandon_trivial_heads(ctx, &[src.info, tgt.info]));
 
     Ok(OperationOutcome::merged(merge_id, warnings))
 }
 
 // ---------------------------------------------------------------------------
-// Close (merge into target, forget source)
+// Close (forget source, merge into target)
 // ---------------------------------------------------------------------------
 
-/// Merge source into target using pre-computed effective heads, then forget source.
+/// Forget the source, then merge the planned effective heads in the target workspace.
 ///
 /// Callers are responsible for resolving workspace staleness afterward.
 pub fn merge_close(
@@ -681,22 +962,23 @@ pub fn merge_close(
     let src_eff = &src.info.effective_head;
     let tgt_eff = &tgt.info.effective_head;
 
-    // 1. Forget source workspace (snapshots source before forgetting).
-    advisories.jj_warnings(forget_workspace(ctx, src.ws, recovery)?);
+    // 1. Forget source workspace, after a snapshot of its own.
+    let forgotten = forget_source(ctx, src, "merge", advisories, recovery)?;
 
     // 2. Create merge with effective heads as parents (in target workspace).
     // new_merge auto-snapshots target (runs without --ignore-working-copy).
     let detail = merge_detail(src.name(), src_eff, tgt.name(), tgt_eff);
     let merge_msg = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
-    recovery.arm(ctx)?;
     let merge_id = jujutsu::new_merge(
         ctx,
         tgt.ws,
+        tgt.info,
+        None,
         &[MutationRev::change(src_eff)?, MutationRev::change(tgt_eff)?],
         &merge_msg,
         author,
     )
-    .map_err(step_failed("merge", true, recovery))?;
+    .map_err(forgotten.step_failed("merge"))?;
 
     // 3. Abandon trivial heads (non-critical cleanup).
     let warnings = find_abandon_trivial_heads(ctx, &[src.info, tgt.info]);
@@ -704,47 +986,58 @@ pub fn merge_close(
     Ok(OperationOutcome::merged(merge_id, warnings))
 }
 
-/// Squash source's unique chain, merge with target, then forget source.
+/// Forget source, squash `range` into one commit, and merge that with target.
+///
+/// Check the planned `range` before forgetting the source. If it changes
+/// while `jj workspace forget` runs, stop before squashing.
 ///
 /// Callers are responsible for resolving workspace staleness afterward.
 pub fn squash_close(
     ctx: &RepoContext,
     src: WsRef<'_>,
     tgt: WsRef<'_>,
-    lca: &str,
+    range: &jj_utils::SquashRange,
     author: Option<&str>,
     advisories: &LateAdvisories,
     recovery: &Recovery,
 ) -> Result<OperationOutcome> {
-    let src_eff = &src.info.effective_head;
     let tgt_eff = &tgt.info.effective_head;
 
+    ensure_range_current(ctx, src, range)?;
     // Read the descriptions before anything is forgotten. This query is strict
-    // about record framing, and a failure after `forget_workspace` would leave
+    // about record framing, and a failure after `forget_source` would leave
     // the source unregistered with no squash and no merge.
-    let full_descs = chain_descriptions(ctx, lca, src_eff)?;
+    let full_descs = chain_descriptions(ctx, range)?;
 
-    // 1. Forget source workspace (snapshots source before forgetting).
-    advisories.jj_warnings(forget_workspace(ctx, src.ws, recovery)?);
+    // 1. Forget source workspace, after a snapshot of its own.
+    let mut forgotten = forget_source(ctx, src, "squash", advisories, recovery)?;
 
-    // 2-3. Squash unique chain into a single commit.
-    let squash_target = squash_chain(ctx, src, tgt, lca, full_descs, true, recovery)?;
+    // 2-3. Squash the source's own commits into one.
+    squash_chain(
+        ctx,
+        src,
+        tgt,
+        range,
+        &full_descs,
+        Some(&forgotten),
+        recovery,
+    )?;
+    // With only the destination, jj has nothing to fold and records no squash.
+    forgotten.squashed = range.revisions.len() > 1;
 
     // 4. Create merge with squashed source and target (in target workspace).
-    let detail = merge_detail(src.name(), &squash_target, tgt.name(), tgt_eff);
+    let detail = merge_detail(src.name(), range.destination.as_arg(), tgt.name(), tgt_eff);
     let merge_msg = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
-    recovery.arm(ctx)?;
     let merge_id = jujutsu::new_merge(
         ctx,
         tgt.ws,
-        &[
-            MutationRev::change(&squash_target)?,
-            MutationRev::change(tgt_eff)?,
-        ],
+        tgt.info,
+        None,
+        &[range.destination.clone(), MutationRev::change(tgt_eff)?],
         &merge_msg,
         author,
     )
-    .map_err(step_failed("merge", true, recovery))?;
+    .map_err(forgotten.step_failed("merge"))?;
 
     // 5. Abandon trivial heads.
     let warnings = find_abandon_trivial_heads(ctx, &[src.info, tgt.info]);
@@ -767,15 +1060,18 @@ pub fn fast_forward_close(
     recovery: &Recovery,
 ) -> Result<OperationOutcome> {
     // 1. Forget source workspace. src_effective_head remains in the graph.
-    advisories.jj_warnings(forget_workspace(ctx, src.ws, recovery)?);
+    let forgotten = forget_source(ctx, src, "fast-forward", advisories, recovery)?;
 
     // 2. Move target's @ directly onto src_effective_head (no new commit).
     let head = MutationRev::change(&src.info.effective_head)?;
-    jj_utils::edit_workspace_head(ctx, tgt, &head).map_err(step_failed(
-        "fast-forward",
-        true,
-        recovery,
-    ))?;
+    jj_utils::edit_workspace_head(
+        ctx,
+        tgt,
+        &head,
+        (tgt.name(), &tgt_info.actual_commit),
+        || mutation_rev::refuse_id_shaped_refs(ctx),
+    )
+    .map_err(forgotten.step_failed("fast-forward"))?;
 
     // 3. Abandon target's old trivial head, if any.
     Ok(OperationOutcome::from_warnings(find_abandon_trivial_heads(
@@ -818,64 +1114,61 @@ pub fn rebase(
     Ok(OperationOutcome::default())
 }
 
-/// Squash source's unique chain into a single commit, then confluence-merge
-/// with the target.
+/// Squash source's own commits ([`jj_utils::SquashRange`]) into one, then
+/// confluence-merge with the target.
+///
+/// `range` is what planning resolved. If it has changed since, this
+/// fails before the squash.
 ///
 /// Callers are responsible for resolving workspace staleness afterward.
 pub fn squash(
     ctx: &RepoContext,
     src: WsRef<'_>,
     tgt: WsRef<'_>,
-    lca: &str,
+    range: &jj_utils::SquashRange,
     author: Option<&str>,
     recovery: &Recovery,
 ) -> Result<OperationOutcome> {
-    let src_eff = &src.info.effective_head;
     let tgt_eff = &tgt.info.effective_head;
 
-    // Snapshot target before mutating (source is handled by new_merge's
-    // auto-snapshot, which runs without --ignore-working-copy).
+    // Preserve pending target edits before the squash itself.
     jujutsu::snapshot_ws(ctx, tgt.ws)?;
 
-    // 1-2. Squash unique chain into a single commit. Nothing has been mutated
-    // yet beyond the target snapshot, so a description-query failure simply
-    // propagates rather than needing a recovery policy.
-    let full_descs = chain_descriptions(ctx, lca, src_eff)?;
-    let squash_target = squash_chain(ctx, src, tgt, lca, full_descs, false, recovery)?;
+    // 1-2. Squash the source's own commits into one. Nothing has been mutated
+    // yet beyond the target snapshot, so a failed query simply propagates
+    // rather than needing a recovery policy.
+    let full_descs = chain_descriptions(ctx, range)?;
+    squash_chain(ctx, src, tgt, range, &full_descs, None, recovery)?;
 
-    // 3. Create merge with squashed source (change_id stable) and target.
-    let detail = merge_detail(src.name(), &squash_target, tgt.name(), tgt_eff);
+    // A squash can replace the source's working copy with an empty child
+    // of the destination. Verify that new head, then pin it for the merge.
+    let squashed = jj_utils::resolve_workspace_head_info(ctx, src.name())?;
+    anyhow::ensure!(
+        squashed.effective_head == range.destination.as_arg(),
+        "source workspace changed after the squash; please retry"
+    );
+    // 3. Create merge with squashed source and target.
+    let detail = merge_detail(src.name(), range.destination.as_arg(), tgt.name(), tgt_eff);
     let merge_msg = jj_utils::make_desc(jj_utils::Op::Merge, Some(&detail));
     recovery.arm(ctx)?;
     let merge_id = jujutsu::new_merge(
         ctx,
         src.ws,
-        &[
-            MutationRev::change(&squash_target)?,
-            MutationRev::change(tgt_eff)?,
-        ],
+        &squashed,
+        Some((tgt.ws, tgt.info)),
+        &[range.destination.clone(), MutationRev::change(tgt_eff)?],
         &merge_msg,
         author,
     )
     .map_err(step_failed("merge", true, recovery))?;
 
     // 5. Step both workspaces forward from the merge.
-    let step_msg = jj_utils::make_desc(jj_utils::Op::Step, None);
-    jujutsu::progress_workspace(ctx, src.ws, &step_msg, author)
-        .with_context(|| format!("step {}", src.name()))?;
-    jujutsu::new_on_in_workspace(
-        ctx,
-        tgt.ws,
-        &MutationRev::change(&merge_id)?,
-        &step_msg,
-        author,
-    )
-    .with_context(|| format!("step {}", tgt.name()))?;
+    let mut warnings = step_after_merge(ctx, src, tgt, &merge_id, author)?;
 
     // 6. Abandon both trivial heads.
     // Source trivial head is outside the squash range (beyond src_eff)
     // and persists as an orphan after the squash. Must explicitly abandon.
-    let warnings = find_abandon_trivial_heads(ctx, &[src.info, tgt.info]);
+    warnings.extend(find_abandon_trivial_heads(ctx, &[src.info, tgt.info]));
 
     Ok(OperationOutcome::merged(merge_id, warnings))
 }
@@ -895,10 +1188,6 @@ pub fn merge_abandon_parents_old(
     let src_eff = &src.info.effective_head;
     let tgt_eff = &tgt.info.effective_head;
 
-    // Snapshot target before mutating (source is handled by new_merge's
-    // auto-snapshot, which runs without --ignore-working-copy).
-    jujutsu::snapshot_ws(ctx, tgt.ws)?;
-
     // 1. Create merge with actual heads as parents.
     let merge_detail = format!(
         "{tgt_name}@{tgt_eff} into {src_name}@{src_eff}",
@@ -910,6 +1199,8 @@ pub fn merge_abandon_parents_old(
     let merge_id = jujutsu::new_merge(
         ctx,
         src.ws,
+        src.info,
+        Some((tgt.ws, tgt.info)),
         &[
             MutationRev::change(src_head)?,
             MutationRev::change(tgt_head)?,
@@ -955,7 +1246,8 @@ mod tests {
         let recovery = Recovery::from_heads(&OpHeads::sorted_for_test(vec![id]));
         assert_eq!(
             recovery.hint(),
-            " (to return to before this command: jj op restore 0123456789ab)"
+            " (jj op restore 0123456789ab undoes this command and later changes, \
+             including saved file edits)"
         );
     }
 
@@ -1065,6 +1357,8 @@ mod tests {
         use crate::commands::create::CreateInput;
         for stderr in [
             "Error: Workspace named 'feat' already exists",
+            "Hint: check a large file\nError: Workspace named 'feat' already exists",
+            "Warning: skipped files\nHint: check them\nError: Destination path exists and is not an empty directory",
             "Error: Destination path exists and is not an empty directory",
         ] {
             let error = anyhow::Error::new(jujutsu::JjCommandError::for_test(
@@ -1083,6 +1377,8 @@ mod tests {
     fn other_workspace_add_failures_are_not_input() {
         for stderr in [
             "Error: Failed to create Git worktree",
+            "Error: Failed to create Git worktree\nHint: try again\nError: Workspace named 'feat' already exists",
+            "Internal error: failed\nCaused by:\nError: Workspace named 'feat' already exists",
             "Error: Workspace named 'feat' already exists in another way",
             "Error: Revision `zz` doesn't exist",
         ] {

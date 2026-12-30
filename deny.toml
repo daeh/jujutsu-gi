@@ -1,4 +1,4 @@
-# cargo-deny configuration. Run with `task deny` or `cargo deny check`.
+# cargo-deny configuration. Run with `task deny` or `cargo deny --workspace --locked check`.
 # See https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -15,6 +15,8 @@ yanked = "deny"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Keep local paths to ji and ji-test-support independent of release versions.
+allow-wildcard-paths = true
 deny = []
 
 [licenses]

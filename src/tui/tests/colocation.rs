@@ -78,6 +78,86 @@ fn bookmark_batch_exports_successful_moves_despite_one_failure_before_history_po
 }
 
 #[test]
+fn undoing_a_bookmark_change_asks_about_a_save_before_it() {
+    for kind in ["create", "tug", "delete"] {
+        let (_env, _recorder, root, mut app, target) = fixture();
+        let action = match kind {
+            "create" => PendingHandoff::BookmarkCreate {
+                name: "fresh".into(),
+                change_id: target,
+            },
+            "tug" => tug(&root, &target, &["first"]),
+            _ => PendingHandoff::BookmarkDelete {
+                names: vec!["first".into()],
+                subject: BookmarksSubject {
+                    name: "default".into(),
+                    root: root.clone(),
+                },
+            },
+        };
+        let saved = root.join("saved.txt");
+        std::fs::write(&saved, "saved").unwrap();
+        let output = effect::execute(action, &app.ctx);
+        effect::apply(&mut app, output);
+        assert!(app.action_history.can_undo(), "{kind}");
+        let tui = await_job(press(Tui::starting_in(app, Mode::List), KeyCode::Char('Z')));
+        assert!(
+            matches!(tui.mode(), Mode::UndoRedoConfirm { is_redo: false }),
+            "{kind}"
+        );
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "saved", "{kind}");
+    }
+}
+
+/// The dialog showed the bookmark where jj had it. Importing the branch first
+/// would delete it wherever Git has it now.
+#[test]
+fn deleting_a_bookmark_keeps_a_branch_that_git_moved_meanwhile() {
+    let (env, _recorder, root, mut app, target) = fixture();
+    let moved = env.jj(
+        &root,
+        &[
+            "log",
+            "--no-graph",
+            "--revision",
+            &target,
+            "--template",
+            "commit_id",
+        ],
+    );
+    let out = env
+        .audited_utility(
+            Path::new("/usr/bin/git"),
+            &root,
+            &["update-ref", "refs/heads/first", &moved],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let output = effect::execute(
+        PendingHandoff::BookmarkDelete {
+            names: vec!["first".into()],
+            subject: BookmarksSubject {
+                name: "default".into(),
+                root: root.clone(),
+            },
+        },
+        &app.ctx,
+    );
+    effect::apply(&mut app, output);
+    assert_eq!(git_ref(&env, &root, "first"), moved);
+    let text = app.status.plain_text();
+    assert!(
+        text.contains("first"),
+        "ji must report the branch it left: {text}"
+    );
+}
+
+#[test]
 fn bookmark_move_undo_redo_need_no_confirmation_after_export() {
     let (env, recorder, root, mut app, target) = fixture();
     let before = git_ref(&env, &root, "first");
@@ -132,6 +212,31 @@ fn id_shaped_bookmark_refusals_never_dispatch_or_export() {
         effect::apply(&mut app, output);
         assert!(app.status.plain_text().contains("named like a revision id"));
     }
+}
+
+#[test]
+fn a_new_bookmark_name_shaped_like_an_id_is_never_created() {
+    let (_env, recorder, _root, mut app, target) = fixture();
+    let shaped = "k".repeat(32);
+    let output = effect::execute(
+        PendingHandoff::BookmarkCreate {
+            name: shaped.clone(),
+            change_id: target,
+        },
+        &app.ctx,
+    );
+    assert_eq!(
+        recorder.calls_with(&["bookmark", "create"]),
+        Vec::<Vec<String>>::new()
+    );
+    effect::apply(&mut app, output);
+    let status = app.status.plain_text();
+    assert!(
+        status.contains(&format!(
+            "bookmark name '{shaped}' has the form of a full change or commit id"
+        )),
+        "{status}"
+    );
 }
 
 #[test]

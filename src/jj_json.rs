@@ -101,7 +101,6 @@ pub(crate) fn op_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error>
 }
 
 /// Validate every full change id in an array.
-#[cfg(test)]
 pub(crate) fn change_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     struct Id(#[serde(deserialize_with = "change_id")] String);

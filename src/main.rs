@@ -48,6 +48,7 @@ fn main() -> anyhow::Result<()> {
             path,
             message,
             create_if_necessary,
+            nested,
         }) => {
             if create_if_necessary {
                 tui::create_or_switch(
@@ -57,10 +58,15 @@ fn main() -> anyhow::Result<()> {
                     message.as_deref(),
                 )
             } else {
+                let destination = if nested {
+                    commands::create::Destination::Nested
+                } else {
+                    commands::create::Destination::from_override(path.as_deref())
+                };
                 tui::create(
                     &bookmark,
                     revision.as_deref(),
-                    path.as_deref(),
+                    destination,
                     message.as_deref(),
                 )
             }
@@ -84,6 +90,7 @@ fn main() -> anyhow::Result<()> {
             // Anchor once, here, before anything reads the repository. Nothing
             // below re-anchors.
             let ctx = commands::anchor()?;
+            let _lock = commands::repo_lock::RepoLock::acquire(&ctx, false)?;
             let repo_root = ctx.root().to_path_buf();
             let cfg = config::load_config(&ctx)?;
             let repo_name = config::resolve_repo_name(&cfg, &repo_root);
@@ -97,6 +104,9 @@ fn main() -> anyhow::Result<()> {
             // workspace would gut the repo and remove the rescue target (repo_root).
             if src_name == "default" {
                 bail!("refusing to close the default workspace");
+            }
+            if needs_target {
+                refuse_same_workspace(&src_name, &tgt_name)?;
             }
             // Capture the launch cwd before close/removal. Close decides whether
             // it is closing the current workspace by identity before the forget.
@@ -127,9 +137,13 @@ fn main() -> anyhow::Result<()> {
             // edits into a workspace's @ (emptiness, revision data).
             let workspaces = jujutsu::list_workspaces(&ctx)?;
 
-            // Gather revisions for the source workspace (needed for abandon).
             let src_ws = workspaces.iter().find(|w| w.name == src_name);
-            let revisions = src_ws.map(|w| w.revisions.clone()).unwrap_or_default();
+            let revisions = commands::close::abandonable_revisions(
+                &src_name,
+                workspaces
+                    .iter()
+                    .map(|w| (w.name.as_str(), w.revisions.as_slice())),
+            );
 
             let params = commands::close::CloseParams {
                 ctx: &ctx,
@@ -152,6 +166,10 @@ fn main() -> anyhow::Result<()> {
                 preserve_finder_xattrs: cfg.preserve_finder_xattrs,
             };
 
+            if delete_files {
+                // The check reads the whole directory, which can take seconds.
+                eprintln!("(ji)::checking {} for other workspaces", src_path.display());
+            }
             let result = commands::close::close(&params)?;
 
             let had_post_errors = !result.post_errors.is_empty();
@@ -171,16 +189,21 @@ fn main() -> anyhow::Result<()> {
             if let Some(pending) = result.pending_remove_path {
                 let shown = pending.operational_path().display();
                 eprintln!("(ji)::removing {shown}");
-                // Re-proved immediately before the recursive delete: close
+                // Checked again immediately before the recursive delete: close
                 // retained this directory before its own mutations, and the
-                // pathname on its own cannot say whether it still leads there.
-                match workspace_link::remove_retained_dir(&pending) {
+                // pathname on its own cannot say whether it still leads there,
+                // or whether another workspace is in it by now.
+                match commands::removal::remove_workspace_files(&ctx, &pending) {
                     workspace_link::GuardedRemoval::Removed => {}
                     workspace_link::GuardedRemoval::NothingToRemove => {
                         eprintln!("(ji)::removing skipped: {shown} was already gone");
                     }
                     workspace_link::GuardedRemoval::Refused(why) => {
-                        eprintln!("(ji)::removing refused: {shown} — {why}");
+                        eprintln!(
+                            "(ji)::removing refused: workspace {} was closed, but {shown} was not \
+                             removed: {why}",
+                            approvals::render_line(&src_name)
+                        );
                         remove_failed = true;
                     }
                 }
@@ -209,6 +232,7 @@ fn main() -> anyhow::Result<()> {
             // Anchor once, here, before anything reads the repository. Nothing
             // below re-anchors.
             let ctx = commands::anchor()?;
+            let _lock = commands::repo_lock::RepoLock::acquire(&ctx, false)?;
             let repo_root = ctx.root().to_path_buf();
             let cfg = config::load_config(&ctx)?;
             let repo_name = config::resolve_repo_name(&cfg, &repo_root);
@@ -217,6 +241,7 @@ fn main() -> anyhow::Result<()> {
 
             let (src_name, src_path, tgt_name, tgt_path) =
                 resolve_src_tgt(&ctx, &workspaces, source.as_deref(), target.as_deref())?;
+            refuse_same_workspace(&src_name, &tgt_name)?;
 
             // Entry snapshot (conditional): every transfer method consumes
             // both workspaces. Runs before param state is gathered.
@@ -270,6 +295,7 @@ fn main() -> anyhow::Result<()> {
         Some(Commands::Sync { target, source }) => {
             // Anchor once, here, before anything reads the repository.
             let ctx = commands::anchor()?;
+            let _lock = commands::repo_lock::RepoLock::acquire(&ctx, false)?;
             let repo_root = ctx.root().to_path_buf();
             let cfg = config::load_config(&ctx)?;
             let repo_name = config::resolve_repo_name(&cfg, &repo_root);
@@ -515,6 +541,17 @@ fn resolve_src_tgt(
     };
 
     Ok((src_name, src_path, tgt_name, tgt_path))
+}
+
+/// A workspace cannot be moved into itself. `sync` needs no such check: with
+/// itself, a workspace is already in sync.
+fn refuse_same_workspace(source: &str, target: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        source != target,
+        "source and target are the same workspace: {}",
+        approvals::render_line(source)
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

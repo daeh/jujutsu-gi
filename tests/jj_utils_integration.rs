@@ -414,6 +414,10 @@ fn make_head_creates_revision_on_parent() {
         &repo.ctx(),
         &feature,
         Some(&ji::mutation_rev::MutationRev::change(&work_id).unwrap()),
+        &[(
+            "feature",
+            &repo.jj_query(repo.root(), "feature@", "commit_id"),
+        )],
         jj_utils::Op::FastForward,
         Some("test"),
         None,
@@ -482,7 +486,7 @@ fn resolve_singular_bookmark_recovers_a_sanitized_slash_alias() {
 }
 
 #[test]
-fn resolve_singular_bookmark_prefers_an_exact_match_over_a_slash_alias() {
+fn resolve_singular_bookmark_errors_on_an_exact_match_plus_a_slash_alias() {
     let repo = TestRepo::new();
     repo.commit_file("a.txt", "a", "base");
     let base = repo.change_id("@");
@@ -490,8 +494,8 @@ fn resolve_singular_bookmark_prefers_an_exact_match_over_a_slash_alias() {
     repo.commit_file("b.txt", "b", "second");
     let second = repo.change_id("@");
 
-    // Both exist; `feat-x` is exact and must win outright rather than being
-    // treated as ambiguous against the alias.
+    // Either could be the bookmark the workspace was created with, so the exact
+    // name does not win.
     repo.jj_at(
         repo.root(),
         &["bookmark", "create", "feat-x", "--revision", &base],
@@ -501,11 +505,13 @@ fn resolve_singular_bookmark_prefers_an_exact_match_over_a_slash_alias() {
         &["bookmark", "create", "feat/x", "--revision", &second],
     );
 
-    let found = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "feat-x")
-        .expect("an exact match plus an alias is not ambiguous")
-        .expect("bookmark should be found");
-    assert_eq!(found.name, "feat-x");
-    assert_eq!(found.change_id, base);
+    let err = ji::jujutsu::resolve_singular_bookmark(&repo.ctx(), "feat-x")
+        .expect_err("an exact match plus an alias must be an error");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("ambiguous") && msg.contains("feat-x") && msg.contains("feat/x"),
+        "error should name both bookmarks, got: {msg}"
+    );
 }
 
 #[test]

@@ -58,7 +58,7 @@ them.
   the [sync state](#sync-state-detection) and dispatches to a concrete method.
 
 - **Disposal method** — a close method that does not require a target: `detach` and `abandon`. Both
-  forget the source workspace; `abandon` additionally abandons its revisions.
+  forget the source workspace. `abandon` also discards its own revisions.
 
 ## Reading the command sequences
 
@@ -66,15 +66,13 @@ In the diagrams, `src_eff` / `tgt_eff` are the effective heads, `src_at` / `tgt_
 `@`, `lca` is the selected fork point, and `{src}` / `{tgt}` are the workspace names.
 `[{ws}] jj ...` means the command runs with that workspace's directory as its working directory.
 
-**The command sequences are condensed, not transcripts.** They show the shape of each method, and
-several lines stand for more than one call — the single `jj abandon -- {src_trivial} {tgt_trivial}`,
-for instance, represents a loop that re-checks each revision and abandons them one at a time,
-stopping at the first revision a bookmark points to. They also omit `--ignore-working-copy` (see
-below) and the protection and cleanup passes. Do not expect to paste them.
-
-One of them is also **inaccurate in a specific way**, noted where it appears: the abandon comment in
-[Close: abandon](#close-abandon). It is reproduced unchanged here on purpose; the correction sits in
-the prose beside it.
+**The command sequences are condensed.** They omit `--ignore-working-copy` (see below) and some
+checks and cleanup steps. For example, `jj abandon -- {src_trivial} {tgt_trivial}` stands for
+separate cleanup passes. After sync, transfer, or close, ji checks each workspace's former trivial
+heads in order, starting at the tip.
+Cleanup stops on that side at the first local bookmark, divergent change ID,
+or revision that is a workspace's working-copy commit or one of its ancestors.
+[Close with abandon](#close-abandon) uses a different rule.
 
 ### A note on `--ignore-working-copy`
 
@@ -86,14 +84,13 @@ neither snapshots the working copy nor writes it out on each call. The deliberat
   snapshot of the involved workspaces, the
   [pre-execution protection snapshot](#pre-execution-protection-snapshot) of attached workspaces,
   the snapshot before `jj workspace forget`, and the target snapshot ahead of the transfer merge
-  variants. Close's merge is not in this list: it relies on the live `jj new` below to snapshot the
-  target instead. Nor is the forget in `ji new`'s unwind, which deliberately does *not* snapshot:
-  it is undoing a materialization, and capturing the on-disk state into a revision is the opposite
-  of the intent. Close's forget does snapshot, because there the working copy holds work that is
-  about to be integrated.
+  variants.
+  Close relies on a live `jj new` to snapshot the merge target.
+  A creation unwind forgets the workspace without snapshotting it.
 - **Commands that must read or write the working copy live** (auto-snapshot inherent): the
-  merge-commit creation in the source/target workspace, `jj workspace add`,
-  `jj workspace update-stale`, and the live `jj status`/`jj log` staleness and safety probes.
+  merge-commit creation in the source/target workspace, `jj describe` to preserve an empty merge,
+  `jj workspace add`, `jj workspace update-stale`, and the live `jj status`/`jj log` staleness and
+  safety probes.
 
 The command sequences below omit the `--ignore-working-copy` flag for readability; the authoritative
 classification of every call is the snapshot-policy census in `src/jujutsu.rs`.
@@ -121,15 +118,12 @@ For an involved workspace, any of these states is fatal.
 An I/O error inside a resolvable root, such as a permission failure or symlink loop in `.jj`
 or `.jj/repo`, still aborts the operation.
 
-ji snapshots the attached workspaces to capture pending edits before a rebase:
-third parties first and the involved source/target last,
-with descendant-first ordering within each group.
-A jj-stale third-party workspace is skipped separately;
-its edits belong to the `jj workspace update-stale` workflow.
-All other snapshot failures abort the operation.
-Afterwards ji re-verifies that nothing but snapshots moved the operation log
-and that the re-detected plan is equivalent to the validated one;
-otherwise it aborts before the planned mutation.
+ji snapshots the attached workspaces to capture pending edits before a rebase: third parties first
+and the involved source/target last, with descendant-first ordering within each group. A jj-stale
+third-party workspace is skipped separately; its edits belong to the `jj workspace update-stale`
+workflow. All other snapshot failures abort the operation. Afterwards ji
+[checks the operation log and the plan again](#operation-log-validation) before making the planned
+change.
 
 Each later step re-checks the workspaces it acts on:
 snapshots, trailing `update-stale`, Finder-metadata restore, and the post-operation staleness scan.
@@ -165,24 +159,16 @@ ID with more than one visible commit.
 
 ### Operation-log validation
 
-The sync state records the repository's operation head at detection time, and ji re-checks it
-immediately before executing. If the operation head has not moved, the cached information is used
-as-is. If it has moved, what happens depends on the command:
+ji checks the operation log at two points.
 
-- **Close and transfer abort** on any movement, with `repo changed externally, please retry`. Their
-  executable plan spans revisions, bookmarks, and target entries beyond the recorded sync state, so
-  there is no way to prove the plan is still the same one. In normal use this does not trigger — the
-  TUI gate or CLI entry snapshot ran moments earlier.
-
-- **Sync re-detects.** It recomputes the sync state, re-reads the operation head afterwards and
-  retries once if the repository moved during detection, and proceeds only if the whole recomputed
-  plan is equivalent to the validated one. Otherwise it aborts with the same message.
-
-  Equivalence is not only about revisions. Whatever moved the operation head could have moved a
-  bookmark instead, leaving every head and fork point identical — so sync also re-proves the
-  bookmark plan's inputs before forgiving the movement: each workspace's singular bookmark must
-  still resolve to the same bookmark, and each planned destination must still name exactly one
-  visible commit. Any doubt aborts rather than placing a bookmark the preview did not describe.
+1. **Before the protection snapshots**, ji compares the current operation head with the one recorded
+   during sync state detection. On any movement, close and transfer stop with
+   `repo changed, please retry`. Sync can continue if it detects the same plan again, including the
+   singular bookmarks and their destinations.
+2. **During [protection](#pre-execution-protection-snapshot)**, jj can record both snapshots and
+   `export git refs` operations. ji ignores those when checking the log after the snapshots. Any
+   other intervening operation, including a Git import, makes it refuse. The workspaces, bookmarks,
+   and plan must still match. Detach and abandon check the source directly.
 
 ## Adaptive resolution
 
@@ -255,9 +241,7 @@ the TUI filters the list it offers you. Forcing a method outside its well-define
 and occasionally what you want, but it can move a workspace backwards and leave its newer work
 reachable only as an anonymous branch. Where that applies, the method says so.
 
-One forced combination is refused rather than run: a squash needs revisions to squash, and in
-`InSync` or `TargetOnly` the source has none of its own. Both squash methods stop there while
-planning, before anything is mutated. Every other forced combination runs.
+[Squash](#transfer-squash) requires revisions of the source's own, even when forced.
 
 ### Transfer: merge
 
@@ -366,9 +350,7 @@ ji transfer [target] --method rebase
 Replay the source's revisions onto the target's effective head. Only the target is stepped forward;
 the source stays at the rebased position of its original effective head.
 
-The result is linear only if the source's own revisions are — `--source roots(...)` carries
-descendants and preserves whatever shape they had, so a fork in the source's history survives the
-rebase as a fork.
+Rebase preserves forks in the source's history.
 
 **Available in:** `SourceOnly` or `Diverged`. `InSync` and `TargetOnly` have nothing on the source
 side to rebase. Never chosen by adaptive; ask for it explicitly.
@@ -376,17 +358,15 @@ side to rebase. Never chosen by adaptive; ask for it explicitly.
 **Commands:**
 
 ```console
-jj rebase --source "roots({lca}..{src_eff})" --onto {tgt_eff}
+# Change IDs from roots({lca}..{src_eff})
+jj rebase --source "{id1} | ... | {idN}" --onto {tgt_eff}
 [{tgt}] jj new -m "(ji::step-forward)"   # skipped if tgt@ is already a trivial head
 ```
 
-`jj rebase --source <revset>` rebases the given revisions *and their descendants*.
-`roots({lca}..{src_eff})` selects the earliest revisions in that set — those with no ancestor also
-in it — so rebasing them carries everything downstream onto `tgt_eff`.
-
-That reach is worth knowing before you use this method: "their descendants" is not bounded by
-`{lca}..{src_eff}`. It can include a revision serving as a third workspace's working-copy commit,
-which the rebase will move and stale.
+ji resolves `roots({lca}..{src_eff})` to the earliest revisions in that set.
+`jj rebase --source` moves those revisions **and all their descendants** onto `tgt_eff`.
+This can move a third workspace's working-copy commit and leave it stale.
+It can also move commits of a workspace the source was built on.
 
 **Diagram:**
 
@@ -411,34 +391,37 @@ aligns under `C` to mark where the rebased chain attaches.
 ji transfer [target] --method squash
 ```
 
-Squash the source's revisions into one, then merge that with the target's effective head, then step
+Squash the source's own revisions into one, merge that with the target's effective head, and step
 both workspaces forward.
 
-**Available in:** `SourceOnly` or `Diverged`. Never chosen by adaptive, and the TUI offers it only
-when the source's revisions form a linear run. Forcing it in `InSync` or `TargetOnly` fails while
-planning — the source has no revisions of its own — and nothing is mutated.
+**Available in** `SourceOnly` or `Diverged` if the source has revisions of its own.
+Adaptive never chooses squash.
+The [TUI](tui.md#close-and-transfer) also checks for forks.
+
+Start with `lca..src_eff` and exclude every other workspace's working-copy commit and its ancestors.
+If nothing remains, ji refuses during planning.
+This can happen even in `Diverged` if a third workspace uses all the source's revisions.
 
 **Commands:**
 
 ```console
-# X = latest(roots({lca}..{src_eff})) — one root of that set, chosen by committer timestamp.
-jj squash --from "{lca}..{src_eff}" --into {X} --message "(ji::squash) ..."
-
+[{tgt}] jj util snapshot
+# The source's own change IDs, including X, newest first
+jj squash --from "{id1} | {id2} | ... | {idN}" --into {X} --message "(ji::squash) ..."
 [{src}] jj new -m "(ji::merge) {src}@{X} + {tgt}@{tgt_eff}" -- {X} {tgt_eff}
 [{src}] jj new -m "(ji::step-forward)"
 [{tgt}] jj new -m "(ji::step-forward)" -- {merge_id}
 jj abandon -- {src_trivial} {tgt_trivial}    # only the trivials that existed pre-op
 ```
 
-The squash destination is `X = latest(roots({lca}..{src_eff}))` — a **root of that set**, selected
-by committer timestamp, not a position along a path. When the set has several incomparable roots,
-`latest()` picks one of them.
+ji chooses `X` from the remaining revisions. Normally it takes `latest(roots(…))`, the root with the
+latest committer timestamp. On a linear run that is the oldest revision. If the source merged in
+another workspace's work above that root, ji uses `src_eff`, the newest revision, to keep the merge.
+In that case jj moves other bookmarks on the folded revisions to their parents.
 
-`X` keeps its change ID and takes on the combined content, which is why the change ID survives the
-operation. Every other revision in the range is emptied and abandoned by jj: `jj squash` removes the
-`--into` destination from its source set, then drops each remaining source once it is empty. The
-squash message is a structured multi-section string preserving each original revision's description
-under `### (ji::squash) revision N of M ...` headers.
+`X` keeps its change ID. jj excludes it from `--from` and abandons the revisions folded into it.
+When revisions are combined, the squash message includes each original description under its own
+heading.
 
 **Diagram:**
 
@@ -471,14 +454,23 @@ See [adaptive resolution](#adaptive-resolution). Resolves to `fast-forward-targe
 
 ## Close methods
 
-`ji close` integrates the source's work into the target and then forgets the source workspace.
+**Close forgets the source before it merges, squashes, or edits.** The disposal methods skip
+integration. [Detach](#close-detach) keeps the work and [abandon](#close-abandon) discards the
+source's own revisions.
 
-The two disposal methods do not integrate anything, and they differ from each other more than their
-shared label suggests: `abandon` discards the source's work, while `detach` keeps it — the revisions
-stay in the graph, and only the workspace goes away. Do not read "disposal" as "discards your work".
+For merge, squash, fast-forward, adaptive, and detach, ji checks that the source still has the
+planned effective head and only trivial revisions above it.
+If ji detects a move or new work above that head before `jj workspace forget`,
+it stops with `please retry`.
+If ji detects the change after forgetting the source, it stops and
+[explains how to restore the registration](troubleshooting.md#close-stopped-after-forgetting-the-workspace).
+A file saved after the last snapshot can still be lost with
+[file deletion](#delete-files-close-only).
 
-**Close forgets the source workspace first, before it merges, squashes, or edits.** If a later step
-fails, the workspace is already gone. See [failure boundaries](#failure-boundaries).
+If the source is on an empty, undescribed merge that jj would discard,
+ji adds a [merge description](concepts.md#helper-revisions-and-jis-descriptions)
+before forgetting the source.
+The command sequences below omit that conditional step.
 
 ### Close: merge
 
@@ -502,9 +494,8 @@ jj workspace forget -- {src_name}
 jj abandon -- {src_trivial} {tgt_trivial}                 # only the trivials that existed pre-op
 ```
 
-The `jj util snapshot` (run without `--ignore-working-copy`) captures any uncommitted edits in the
-source workspace before it is forgotten, so you don't lose pending work. Every other `jj` call in
-this sequence passes `--ignore-working-copy`.
+ji snapshots pending edits in the source before forgetting it.
+The target's `jj new` also runs with the working copy active.
 
 **Diagram:**
 
@@ -517,10 +508,8 @@ t@:  A → B → C  →  M
      ↳ X → Y → Z ↗
 ```
 
-`M` has parents `tgt_eff` (`C`) and `src_eff` (`Z`). `tgt@` is exactly `M` — no step-forward commit
-after. The source's chain (`X → Y → Z`) still lives in the graph; the `↗` from `Z` points up into
-`M`, showing that `Z` is `M`'s second parent. The source workspace is forgotten but its revisions
-remain.
+`M` has parents `src_eff` (`Z`) and `tgt_eff` (`C`).
+The target stays on `M` and the source's revisions remain in the graph.
 
 ### Close: squash
 
@@ -528,20 +517,22 @@ remain.
 ji close <target> --method squash
 ```
 
-Forget the source, squash its revisions into one, then merge that with the target. The
-target's `@` is the merge commit, and the source's singular bookmark lands on the revision the chain
-was squashed into.
+Forget the source, squash its own revisions into `X`, then merge `X` with the target.
+The target stays on the merge.
+The source's singular bookmark lands on `X`.
 
-**Available in:** `SourceOnly` or `Diverged`. Never chosen by adaptive, and the TUI offers it only
-when the source's revisions form a linear run. Forcing it in `InSync` or `TargetOnly` fails while
-planning — the source has no revisions of its own — and nothing is mutated.
+**Available in** `SourceOnly` or `Diverged`, with the
+[same selection as transfer](#transfer-squash).
+ji chooses `X` from the revisions no other workspace uses.
+If there are none, ji stops before forgetting the source.
+It checks the selection again before squashing.
 
 **Commands:**
 
 ```console
 [{src}] jj util snapshot
 jj workspace forget -- {src_name}
-jj squash --from "{lca}..{src_eff}" --into {X} --message "(ji::squash) ..."
+jj squash --from "{id1} | {id2} | ... | {idN}" --into {X} --message "(ji::squash) ..."
 [{tgt}] jj new -m "(ji::merge) {src}@{X} + {tgt}@{tgt_eff}" -- {X} {tgt_eff}
 jj abandon -- {src_trivial} {tgt_trivial}   # only the trivials that existed pre-op
 ```
@@ -558,8 +549,8 @@ t@:  A → B → C → M
 ```
 
 `X*` has change ID `X` (preserved) and contains the combined content of `X`, `Y`, `Z`. `M` has
-parents `X*` and `tgt_eff` (`C`); `tgt@` is exactly `M`. The `-----↗` traces from `X*` rightward and
-up into `M`, indicating that `X*` is `M`'s second parent. The source workspace is forgotten.
+parents `X*` and `tgt_eff` (`C`); `tgt@` is exactly `M`. The `-----↗` connects `X*` to the merge.
+The source workspace is forgotten.
 
 ### Close: fast-forward
 
@@ -599,8 +590,8 @@ t@:  A → X → Y → Z
 ```
 
 `tgt@` is exactly `Z` (= `src_eff`) after the operation — `jj edit` reassigns the working-copy
-commit without creating a new revision. The target's previous `@` (at `A`) is abandoned if it was a
-trivial head. The source workspace is forgotten.
+commit without creating a revision. The target's previous `@` (at `A`) is subject to
+[trivial-head cleanup](#reading-the-command-sequences). The source workspace is forgotten.
 
 ### Close: detach
 
@@ -608,9 +599,10 @@ trivial head. The source workspace is forgotten.
 ji close --method detach
 ```
 
-Forget the source workspace and keep its work. After applying the selected bookmark policy, ji
-abandons the unreferenced trivial heads it skipped while resolving the effective head. A trivial
-head still pinned by a retained non-singular bookmark stays in the graph.
+Forget the source workspace and keep its work. After applying the bookmark policy, ji
+[cleans up](#reading-the-command-sequences) the trivial heads above the effective head, including
+empty, undescribed revisions. A local bookmark, a divergent change, or a workspace using a revision
+stops the walk.
 
 **Available in:** any sync state. No target is required — one you pass is resolved (an unknown name
 errors) but unused.
@@ -625,7 +617,7 @@ there is nothing to recompute against afterwards.
 [{src}] jj util snapshot
 jj workspace forget -- {src_name}
 jj bookmark set --revision {src_eff} -- {singular_bookmark}  # if needed
-jj abandon -- {unreferenced_trivial_heads...}                # if any
+jj abandon -- {trivial_head}                                 # once per eligible head
 ```
 
 **Diagram:**
@@ -640,11 +632,9 @@ s@: ↳ X → Y → Z
               @
 ```
 
-The meaningful source revisions (`X → Y → Z`) still live in the graph as an anonymous branch off
-`A`. Use `detach` when you want to keep the work reachable but no longer want a workspace sitting on
-it. Trivial heads are removed unless an explicitly retained non-singular bookmark still pins them.
-The source workspace is forgotten, so the `s@` row shows only the surviving revisions — the `@`
-marker below `Z` marks where the last `@` sat before the forget, not a live working-copy commit.
+The source revisions `X → Y → Z` remain reachable as a branch off `A`.
+The `s@` row shows the surviving revisions.
+The `@` below `Z` marks the source's last position before ji forgot the workspace.
 
 ### Close: abandon
 
@@ -652,29 +642,32 @@ marker below `Z` marks where the last `@` sat before the forget, not a live work
 ji close --method abandon
 ```
 
-Forget the source workspace *and* abandon its revisions. This is the one method that throws work
-away.
+Forget the source and discard its own revisions.
+ji starts with `default@.."<source>"@` and excludes every other registered workspace's
+working-copy commit and its ancestors.
+A registration protects those revisions even if the workspace directory is missing.
+The remaining set can include several lines of work.
 
-**Available in:** any sync state. No target is required — one you pass is resolved (an unknown name
-errors) but unused.
+Available in any sync state, without a target.
+
+Before forgetting the source, ji compares the current set of change IDs with the plan.
+If the set changed, for example because another workspace moved onto a revision,
+ji stops with `please retry`.
+It also refuses if any selected revision has undescribed work or the set exceeds
+[50 revisions](troubleshooting.md#ji-close---method-abandon-refuses-safety-cap).
 
 **Commands:**
 
 ```console
 [{src}] jj util snapshot
 jj workspace forget -- {src_name}
-jj abandon -- {rev1} {rev2} ... {revN}   # every revision in the source workspace's chain
+jj abandon -- {rev1} {rev2} ... {revN}   # one call for all remaining IDs, if any
 ```
 
-The fence's comment says "every revision in the source workspace's chain". Two corrections. The set
-is the workspace's **default-relative revision list** — `default@.."<ws>"@`, the same list the TUI
-info panel shows — which is an ancestor set and need not be a chain. And the single `jj abandon`
-line stands for a loop that re-checks each revision and abandons them one at a time, stopping at the
-first one a bookmark points to.
-
-ji caps the operation at 50 revisions (`MAX_DESTRUCTIVE_REVISIONS`). The cap is checked **before**
-the workspace is forgotten, alongside the other pre-flight checks, so a workspace over the cap is
-refused with nothing destroyed; see [failure boundaries](#failure-boundaries).
+After forgetting the source workspace, ji checks whether another workspace now uses those revisions.
+It keeps and names any newly shared revisions, abandons the rest, and exits non-zero if it kept any.
+If the check fails, ji keeps all the revisions, leaves the bookmarks alone, and exits non-zero.
+Otherwise, a bookmark does not stop `jj abandon`.
 
 **Diagram:**
 
@@ -699,7 +692,8 @@ sync state. `InSync` and `TargetOnly` are unavailable.
 
 ## Bookmark actions on close
 
-A workspace usually carries one or more bookmarks. ji splits them into two groups:
+When ji deletes a bookmark, it matches the exact name, even if it contains pattern characters.
+ji handles two groups of bookmarks on close.
 
 - **Singular bookmark** — the one ji manages automatically, identified by deriving a name from the
   `workspace-path` template and the workspace's actual name. See the table below.
@@ -719,27 +713,25 @@ afterwards and place on whatever it finds. `S` and `T` below are the source's an
 pre-operation effective heads — not `@`, which after most operations is a trivial step-forward or
 fast-forward revision.
 
-| Operation                                  | Source singular bookmark      | Target singular bookmark |
-| ------------------------------------------ | ----------------------------- | ------------------------ |
-| `ji sync` — source ahead                   | `S`                           | `S`                      |
-| `ji sync` — target ahead                   | `T`                           | `T`                      |
-| `ji sync` — diverged                       | the merge                     | the merge                |
-| `ji sync` — already in sync                | not touched                   | not touched              |
-| `ji transfer --method fast-forward-target` | `S`                           | `S`                      |
-| `ji transfer --method fast-forward-source` | `T`                           | `T`                      |
-| `ji transfer --method merge`               | the merge                     | the merge                |
-| `ji transfer --method squash`              | the merge                     | the merge                |
-| `ji transfer --method rebase`              | `S`                           | `T`                      |
-| `ji close --method merge`                  | `S`                           | the merge                |
-| `ji close --method squash`                 | **the surviving squash root** | the merge                |
-| `ji close --method fast-forward`           | `S`                           | `S`                      |
-| `ji close --method detach`                 | `S`, frozen before the forget | not touched              |
-| `ji close --method abandon`                | **deleted**                   | not touched              |
+| Operation                                  | Source singular bookmark               | Target singular bookmark |
+| ------------------------------------------ | -------------------------------------- | ------------------------ |
+| `ji sync` — source ahead                   | `S`                                    | `S`                      |
+| `ji sync` — target ahead                   | `T`                                    | `T`                      |
+| `ji sync` — diverged                       | the merge                              | the merge                |
+| `ji sync` — already in sync                | not touched                            | not touched              |
+| `ji transfer --method fast-forward-target` | `S`                                    | `S`                      |
+| `ji transfer --method fast-forward-source` | `T`                                    | `T`                      |
+| `ji transfer --method merge`               | the merge                              | the merge                |
+| `ji transfer --method squash`              | the merge                              | the merge                |
+| `ji transfer --method rebase`              | `S`                                    | `T`                      |
+| `ji close --method merge`                  | `S`                                    | the merge                |
+| `ji close --method squash`                 | [squash destination](#transfer-squash) | the merge                |
+| `ji close --method fast-forward`           | `S`                                    | `S`                      |
+| `ji close --method detach`                 | `S`                                    | not touched              |
+| `ji close --method abandon`                | **deleted**                            | not touched              |
 
-Two rows deserve a word. **Squash-close** leaves the source's bookmark on the revision the chain was
-squashed *into* — a squash preserves that revision's change ID, while the pre-squash effective head
-is consumed and can no longer be placed on at all. **Detach** freezes its value at planning rather
-than recomputing it before the forget; it is the same definition, read earlier.
+**Squash-close** keeps the change ID of the revision squashed into.
+**Detach** uses the effective head ji selected before forgetting the source.
 
 "Exact" here means *this stable change ID, resolved uniquely at the moment of placement* — not an
 immutable commit. Rebase and squash rewrite commits while preserving change IDs, and the bookmark is
@@ -838,18 +830,14 @@ each operation does two things:
 
 ### Delete files (close only)
 
-`ji close --delete-files` (CLI) or the `k` toggle in the TUI close dialog removes the source
-workspace directory *after* the jj-level close succeeds, using a recursive directory delete — the
-TUI preview renders this as `remove directory <path>`, which is a description rather than a command:
-no shell is involved and ji never runs `rm`. In the TUI it is gated behind
-an extra confirmation prompt; in the CLI it runs unconditionally. If the deleted directory was your
-current directory, ji writes a `cd <repo_root>` directive to the
-[shell wrapper](shell-integration.md) so your shell leaves it.
+`ji close --delete-files` and the TUI's `k` toggle request recursive removal of the source directory
+after close. The [deletion checks](cli.md#deleting-files) run before the close and just before ji
+removes the files. The TUI also asks for confirmation between the two checks. Avoid creating or
+restoring a workspace there during close. The final check can miss one that is still being created
+or registers after the check.
 
-A removal failure is printed and exits non-zero — after the `cd` rescue, so your shell is never
-left in a directory that no longer exists. The deletion is not recorded in ji's undo history, so `Z`
-cannot bring the directory back. The same holds for a hook approval: it lives in the global
-approvals store rather than the operation log, so undo does not reach it either.
+The CLI reports a failed removal and exits non-zero after trying to move the shell out of the closed
+workspace. The TUI shows the error. `Z` cannot bring back deleted files.
 
 ### Author override
 
@@ -869,30 +857,35 @@ earlier ones done — with one exception, `ji new`, which unwinds what it can an
 (see the row for it below). The boundary that matters is the point after which the source workspace
 is gone or the graph has already changed.
 
-Failures that happen *before* that boundary leave nothing done. Bookmark planning is one: a
-conflicted or ambiguous singular bookmark, a forced squash with no revisions to squash, and a
-planned destination that does not name exactly one visible commit all stop the operation before its
-first mutation.
+A conflicted or [ambiguous singular bookmark](troubleshooting.md#two-bookmarks-match-one-workspace),
+a forced squash without revisions to squash, or a destination that fails to name one visible commit
+stops the operation during planning.
+A close can describe an empty merge even if `jj workspace forget` then fails.
 
-| Method                        | If a later step fails                                                                                                                                                                                                                                                                                                                                         |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `close --method merge`        | Source already forgotten; the merge may not exist                                                                                                                                                                                                                                                                                                             |
-| `close --method squash`       | Source already forgotten; the squash may have run without the merge                                                                                                                                                                                                                                                                                           |
-| `close --method fast-forward` | Source already forgotten; the target may not have moved                                                                                                                                                                                                                                                                                                       |
-| `close --method detach`       | Source already forgotten; bookmark placement and trivial-head cleanup may be incomplete                                                                                                                                                                                                                                                                       |
-| `close --method abandon`      | Source already forgotten; some revisions may already be abandoned. The 50-revision cap is checked *before* the forget, so an over-cap workspace is refused with nothing destroyed                                                                                                                                                                             |
-| `transfer` (all methods)      | Revisions may already be created or rewritten before the step-forward, bookmark, or staleness steps run                                                                                                                                                                                                                                                       |
-| `ji sync`                     | The same — the merge or fast-forward lands before bookmarks and `update-stale`                                                                                                                                                                                                                                                                                |
-| `ji new`                      | Unwound as far as it can be: bookmark, registration, destination directory, and the source workspace's revision. Hook side effects, a destination a hook changed, and anything a failed unwind step names remain — see [creating a workspace](concepts.md#creating-a-workspace) and [troubleshooting.md](troubleshooting.md#a-ji-new-failed-part-way-through) |
+| Method                        | If a later step fails                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `close --method merge`        | Source already forgotten; the merge may not exist                                                                                                                                                                                                                                                                                      |
+| `close --method squash`       | Source already forgotten; the squash may have run without the merge                                                                                                                                                                                                                                                                    |
+| `close --method fast-forward` | Source already forgotten; the target may not have moved                                                                                                                                                                                                                                                                                |
+| `close --method detach`       | Source already forgotten; bookmark placement and trivial-head cleanup may be incomplete                                                                                                                                                                                                                                                |
+| `close --method abandon`      | The source is already forgotten, and ji may have abandoned some revisions. If the selection exceeds 50 revisions, ji stops before forgetting the source and discards nothing.                                                                                                                                                          |
+| `transfer` (all methods)      | Revisions may already be created or rewritten before the step-forward, bookmark, or staleness steps run                                                                                                                                                                                                                                |
+| `ji sync`                     | The same — the merge or fast-forward lands before bookmarks and `update-stale`                                                                                                                                                                                                                                                         |
+| `ji new`                      | ji tries to delete the bookmark, forget the workspace, remove the directory, and restore the source. It keeps the directory if it detects changes or cannot verify it. See [creating a workspace](concepts.md#creating-a-workspace) and [troubleshooting.md](troubleshooting.md#a-ji-new-failed-part-way-through) for what can remain. |
 
-When a mutating step fails part-way, its recovery hint reads:
+For a close, follow the hint for
+[recovery after forgetting the source](troubleshooting.md#close-stopped-after-forgetting-the-workspace).
+If a sync or transfer stops because a workspace moved, run it again. It then starts from where the
+workspaces are now. A squash that had already run stays.
+Other failures of a sync or transfer usually print the restore point.
 
 ```text
-{step} failed (to return to before this command: jj op restore <op>)
+{step} failed (jj op restore <op> undoes this command and later changes, including saved file edits)
 ```
 
 `<op>` is the 12-hex-digit short ID of the operation current immediately before the command's
 first mutation, after its protection snapshots.
+Restoring it also reverts later changes jj recorded for other processes, including saved file edits.
 If the operation log had diverged, the hint is `(see jj op log to recover)` instead.
 ji does not suggest `jj undo`, which jj 0.48 refuses for an operation from another workspace.
 Restoring affects jj state only: a deleted workspace directory, generated files,

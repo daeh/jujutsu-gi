@@ -608,7 +608,7 @@ fn squash_all_but_root_collapses_linear_chain() {
 // ---------------------------------------------------------------------------
 
 use ji::commands::types::{BookmarkAction, CloseMethod, SyncMode, SyncModeInfo, TransferMethod};
-use ji::{commands, jj_utils, jujutsu};
+use ji::{commands, jujutsu};
 
 #[test]
 fn detach_moves_singular_bookmark_and_abandons_trivial_tip() {
@@ -1375,6 +1375,8 @@ fn plan_equivalent_semantics() {
         tgt_effective_head: "t-eff".into(),
         src_actual_head: "s-act".into(),
         tgt_actual_head: "t-act".into(),
+        src_actual_commit: String::new(),
+        tgt_actual_commit: String::new(),
         src_trivial_id: None,
         tgt_trivial_id: Some("t-act".into()),
         src_trivial_ids: Vec::new(),
@@ -1447,6 +1449,102 @@ fn validate_head_info_flavors() {
     );
 }
 
+/// The change ids of `ws`'s chain (`default@..<ws>@`), newest first.
+fn chain_ids(repo: &TestRepo, ws: &str) -> Vec<String> {
+    let chains = jujutsu::workspace_chains(&repo.ctx()).unwrap();
+    let (_, chain) = chains
+        .into_iter()
+        .find(|(name, _)| name == ws)
+        .unwrap_or_else(|| panic!("{ws} is not registered"));
+    chain.into_iter().map(|r| r.change_id).collect()
+}
+
+/// The set the user confirms comes from `list_workspaces` and the one a close
+/// checks it against from `workspace_chains`. They must be the same set, or
+/// every abandon would be refused as changed.
+#[test]
+fn the_frozen_and_live_abandon_sets_agree() {
+    #[track_caller]
+    fn assert_both(repo: &TestRepo, source: &str, expected: &[String]) {
+        let ctx = repo.ctx();
+        let ids = |revisions: Vec<jujutsu::RevisionInfo>| -> Vec<String> {
+            revisions.into_iter().map(|r| r.change_id).collect()
+        };
+        let listed = jujutsu::list_workspaces(&ctx).unwrap();
+        let frozen = commands::close::abandonable_revisions(
+            source,
+            listed
+                .iter()
+                .map(|w| (w.name.as_str(), w.revisions.as_slice())),
+        );
+        let chains = jujutsu::workspace_chains(&ctx).unwrap();
+        let live = commands::close::abandonable_revisions(
+            source,
+            chains
+                .iter()
+                .map(|(n, chain)| (n.as_str(), chain.as_slice())),
+        );
+        assert_eq!(ids(frozen), expected, "{source}: list_workspaces");
+        assert_eq!(ids(live), expected, "{source}: workspace_chains");
+    }
+
+    // A workspace built on another one: each keeps the other's commits.
+    let repo = TestRepo::new();
+    repo.commit_file("base.txt", "base", "base");
+    add_ws(&repo, "parent", "@");
+    add_ws(&repo, "kid", "parent@");
+    assert_both(&repo, "kid", &[repo.change_id("kid@")]);
+    assert_both(&repo, "parent", &[]);
+
+    // Two workspaces on one commit.
+    let repo = TestRepo::new();
+    repo.commit_file("base.txt", "base", "base");
+    add_ws(&repo, "one", "@");
+    let two = add_ws(&repo, "two", "@");
+    repo.jj_at(&two, &["edit", "one@"]);
+    assert_both(&repo, "one", &[]);
+    assert_both(&repo, "two", &[]);
+
+    // `default` alone.
+    let repo = TestRepo::new();
+    repo.commit_file("base.txt", "base", "base");
+    assert_both(&repo, "default", &[]);
+
+    // Two visible commits share a change id, one below each workspace.
+    let repo = TestRepo::new();
+    repo.commit_file("base.txt", "base", "base");
+    repo.jj(&["new", "--no-edit", "--message", "shared"]);
+    let shared = repo.change_id("@+");
+    let commit = |revset: &str| repo.jj_query(repo.root(), revset, "commit_id");
+    let op = repo.jj(&[
+        "op",
+        "log",
+        "--no-graph",
+        "--limit",
+        "1",
+        "--template",
+        "id.short()",
+    ]);
+    repo.jj(&["describe", "--message", "C1", &shared]);
+    let c1 = commit(&shared);
+    repo.jj(&[
+        &format!("--at-operation={op}"),
+        "describe",
+        "--message",
+        "C2",
+        &shared,
+    ]);
+    let c2 = commit(&format!("change_id({shared}) ~ {c1}"));
+    add_ws(&repo, "s", &c1);
+    add_ws(&repo, "o", &c2);
+    assert_eq!(
+        chain_ids(&repo, "s"),
+        [repo.change_id("s@"), shared.clone()]
+    );
+    assert_eq!(chain_ids(&repo, "o"), [repo.change_id("o@"), shared]);
+    assert_both(&repo, "s", &[repo.change_id("s@")]);
+}
+
 /// Abandon-set verification: a frozen revisions list that no longer matches
 /// The 50-revision safety cap is enforced *before* the workspace is forgotten.
 /// Checking it only inside `abandon_revisions` — after the forget — made an
@@ -1469,7 +1567,7 @@ fn abandon_cap_is_enforced_before_the_forget() {
         repo.jj_at(&feat, &["describe", "-m", &format!("F{i} work")]);
     }
 
-    let live = jj_utils::workspace_unique_change_ids(&repo.ctx(), "feat").unwrap();
+    let live = chain_ids(&repo, "feat");
     assert!(live.len() > 50, "setup: {} revisions, need >50", live.len());
     let revisions: Vec<jujutsu::RevisionInfo> = live
         .iter()
@@ -1527,7 +1625,7 @@ fn abandon_verifies_live_revision_set() {
     std::fs::write(feat.join("f2.txt"), "f2").unwrap();
     repo.jj_at(&feat, &["describe", "-m", "F2"]);
 
-    let live = jj_utils::workspace_unique_change_ids(&repo.ctx(), "feat").unwrap();
+    let live = chain_ids(&repo, "feat");
     assert!(live.len() >= 2, "setup: feat has a unique chain");
 
     // Frozen list deliberately missing one revision (stale capture).
@@ -1570,7 +1668,7 @@ fn abandon_verifies_live_revision_set() {
     // default-relative (the producer definition), not LCA-relative, so this
     // must pass and abandon the chain.
     let other = add_ws(&repo, "other", &m0);
-    let live = jj_utils::workspace_unique_change_ids(&repo.ctx(), "feat").unwrap();
+    let live = chain_ids(&repo, "feat");
     let revisions: Vec<jujutsu::RevisionInfo> = live
         .iter()
         .map(|id| jujutsu::RevisionInfo {
@@ -2703,6 +2801,71 @@ fn create_bookmark(repo: &TestRepo, name: &str, rev: &str) {
     );
 }
 
+#[test]
+fn bookmark_symbols_keep_apostrophes_on_workspace_creation() {
+    check_bookmark_mutations("'qa'", "qa", true);
+}
+
+#[test]
+fn bookmark_symbols_keep_apostrophes_on_creation_at_a_revision() {
+    check_bookmark_mutations("'qa'", "qa", false);
+}
+
+#[test]
+fn bookmark_symbols_keep_non_ascii_letters() {
+    check_bookmark_mutations("café", "cafe", false);
+}
+
+fn check_bookmark_mutations(name: &str, plain: &str, at_workspace: bool) {
+    use ji::mutation_rev::MutationRev;
+
+    let repo = TestRepo::new();
+    repo.commit_file("base", "base", "base");
+    let base = repo.change_id("@");
+    create_bookmark(&repo, plain, "@");
+    repo.jj_new("destination");
+    let destination = repo.change_id("@");
+    repo.jj_new("start");
+    let start = repo.change_id("@");
+    let ctx = repo.ctx();
+    let check = |expected: Option<&str>| {
+        assert_eq!(
+            jujutsu::bookmark_target(&ctx, plain).unwrap().as_deref(),
+            Some(base.as_str())
+        );
+        assert_eq!(
+            jujutsu::bookmark_target(&ctx, name).unwrap().as_deref(),
+            expected
+        );
+    };
+
+    if at_workspace {
+        jujutsu::create_bookmark(&ctx, "default", name).unwrap();
+    } else {
+        jujutsu::create_bookmark_at(&ctx, name, &MutationRev::change(&start).unwrap()).unwrap();
+    }
+    check(Some(&start));
+    jujutsu::bookmark_set_exact(&ctx, name, &MutationRev::change(&destination).unwrap()).unwrap();
+    check(Some(&destination));
+    jujutsu::bookmark_delete(&ctx, name).unwrap();
+    check(None);
+}
+
+#[test]
+fn bookmark_symbols_do_not_retarget_the_plain_namesake() {
+    let repo = TestRepo::new();
+    repo.commit_file("base", "base", "base");
+    let base = repo.change_id("@");
+    create_bookmark(&repo, "qa", "@");
+    create_bookmark(&repo, r#""'qa'""#, "@");
+    repo.jj_new("destination");
+    let destination = repo.change_id("@");
+    let revision = ji::mutation_rev::MutationRev::change(&destination).unwrap();
+    jujutsu::bookmark_set_exact(&repo.ctx(), "'qa'", &revision).unwrap();
+    assert_eq!(repo.change_ids("bookmarks(qa)"), [base]);
+    assert_eq!(repo.change_ids(r#"bookmarks(exact:"'qa'")"#), [destination]);
+}
+
 fn plan_for(
     repo: &TestRepo,
     operation: ResolvedOperation,
@@ -3125,6 +3288,33 @@ fn plan_bookmarks_refuses_a_forced_squash_with_no_unique_chain() {
     }
 }
 
+/// With another workspace on the bottom of the chain, the squash collapses into
+/// the lowest commit that workspace does not use, and the bookmark follows.
+#[test]
+fn plan_bookmarks_puts_a_squash_closed_bookmark_on_the_sources_own_root() {
+    let d = diverged_repo();
+    let feat = d.repo.tmp().join("feat");
+    d.repo.jj_at(&feat, &["new", "-m", "source c3"]);
+    std::fs::write(feat.join("c3.txt"), "c3").unwrap();
+    d.repo.jj_at(&feat, &["status"]);
+    common::add_ws(&d.repo, "sub", &d.squash_root);
+
+    let plan = plan_for(
+        &d.repo,
+        ResolvedOperation::Concrete(Operation::SquashClose),
+        "feat",
+        "default",
+    )
+    .expect("planning should succeed");
+    assert_eq!(
+        planned(&plan),
+        vec![
+            ("feat".to_string(), existing(&d.src_eff)),
+            ("default".to_string(), new_merge()),
+        ]
+    );
+}
+
 #[test]
 fn plan_bookmarks_freezes_the_pre_forget_source_head_for_detach() {
     let repo = TestRepo::new();
@@ -3293,6 +3483,8 @@ fn hand_plan(mutations: Vec<BookmarkMutation>, identities: Vec<WsIdentity>) -> B
             identities,
             destinations,
         },
+        squash: None,
+        detach_head: None,
     }
 }
 
@@ -3694,7 +3886,7 @@ fn the_freshness_gate_refuses_a_destination_that_has_become_divergent() {
 // Creation preflight (#4): predictable failures refused before any mutation
 // ---------------------------------------------------------------------------
 
-use ji::commands::create::{CreateParams, preflight, resolve_workspace_root};
+use ji::commands::create::{CreateParams, NameHolder, preflight, resolve_workspace_root};
 use ji::config::Config;
 
 /// The plan an approved repository hands to creation.
@@ -3738,6 +3930,7 @@ fn create_params<'a>(
         hooks: approved_plan(cfg),
         quiet: false,
         source_expect: None,
+        contained_in: None,
     }
 }
 
@@ -4325,6 +4518,42 @@ fn create_refuses_a_broken_entry_workspace_even_with_a_healthy_source() {
     assert!(!dest.exists());
 }
 
+/// The advice is a command to run, so it names the workspace, not its part in
+/// the creation.
+#[test]
+fn a_creation_refusal_names_the_registered_workspace_to_forget() {
+    let repo = TestRepo::new();
+    let ctx = repo.ctx();
+    repo.commit_file("base.txt", "base", "base revision");
+    let base = repo.change_id("@");
+    let [healthy, broken] = ["alpha", "beta"].map(|name| add_ws(&repo, name, &base));
+    let unregistered = repo.tmp().join("plain");
+    std::fs::create_dir(&unregistered).unwrap();
+    break_ws_link(&repo, &broken, BreakMode::Dangling);
+
+    let cfg = Config::default();
+    let dest = repo.tmp().join("new");
+    for (role, bad, advice) in [
+        ("source", &broken, Some("`jj workspace forget beta`")),
+        ("entry", &broken, Some("`jj workspace forget beta`")),
+        ("source", &unregistered, None),
+    ] {
+        let mut params = create_params(&ctx, &cfg, &healthy, &dest, "new");
+        if role == "source" {
+            params.source_ws_root = bad;
+        } else {
+            params.entry_ws_root = bad;
+        }
+        let err = commands::create::create(&params).expect_err("a broken workspace must refuse");
+        let text = format!("{err:#}");
+        assert!(text.contains(&format!("the {role} workspace at")), "{text}");
+        match advice {
+            Some(advice) => assert!(text.contains(advice), "{role}: {text}"),
+            None => assert!(!text.contains("workspace forget"), "{role}: {text}"),
+        }
+    }
+}
+
 #[test]
 fn resolve_workspace_root_follows_identity_not_the_spelling_it_was_given() {
     // Containment is decided by walking the candidate's ancestors and comparing
@@ -4545,13 +4774,13 @@ fn preflight_reports_a_taken_bookmark_and_a_clean_destination() {
 
     let taken = preflight(&create_params(&ctx, &cfg, repo.root(), &dest, "taken"))
         .expect("a taken bookmark is recorded, not raised");
-    assert!(taken.bookmark_taken);
+    assert_eq!(taken.bookmark_taken, Some(NameHolder::Bookmark));
     assert_eq!(taken.attempted_name, "feat");
     assert!(taken.destination_absent_at_preflight);
 
     let free = preflight(&create_params(&ctx, &cfg, repo.root(), &dest, "free"))
         .expect("a free bookmark preflights cleanly");
-    assert!(!free.bookmark_taken);
+    assert_eq!(free.bookmark_taken, None);
     assert!(free.destination_absent_at_preflight);
 }
 
@@ -4587,9 +4816,11 @@ fn create_and_record(
     let (source_progress, added) = operations::create_workspace(
         &repo.ctx(),
         &repo.assessed_default(),
+        &repo.assessed_default(),
         revision,
         &leaf,
         &format!("{name} start"),
+        None,
         None,
     );
     added.expect("jj workspace add");
@@ -4620,7 +4851,7 @@ fn creating_from_a_working_head_records_how_to_put_the_source_back() {
 
     let SourceProgress::Progressed {
         restore_commit,
-        step_change,
+        step,
     } = &txn.source_progress
     else {
         panic!("a non-trivial head must step the source forward: {txn:?}");
@@ -4629,9 +4860,9 @@ fn creating_from_a_working_head_records_how_to_put_the_source_back() {
         *restore_commit, before,
         "the restore commit must be the exact revision the source sat on"
     );
-    let step = step_change
-        .as_deref()
-        .expect("the step's change id must be captured");
+    let head = step.as_ref().expect("the step must be captured");
+    assert_eq!(head.commit_id, commit_id(&repo, "@"));
+    let step = head.change_id.as_str();
     assert_eq!(
         step,
         repo.jj_query(repo.root(), "\"default\"@", "change_id"),
@@ -4667,14 +4898,20 @@ fn the_unwind_forgets_the_workspace_removes_it_and_restores_the_source() {
 
     let (dest, mut txn) = create_and_record(&repo, "feat", "@");
     jujutsu::create_bookmark(&repo.ctx(), "feat", "feat").unwrap();
-    txn.bookmark_created = Some("feat".to_string());
+    txn.registration = create_unwind::RegistrationEvidence::capture(
+        &repo.ctx(),
+        "feat",
+        txn.destination.as_ref().unwrap(),
+    )
+    .sealed();
+    txn.bookmark_created = Some(txn.registration.bookmark("feat"));
     let SourceProgress::Progressed {
-        step_change: Some(step),
-        ..
+        step: Some(step), ..
     } = txn.source_progress.clone()
     else {
         panic!("setup: the source must have been stepped forward");
     };
+    let step = step.change_id;
 
     let report = create_unwind::run_unwind(&repo.ctx(), &txn);
 
@@ -4708,27 +4945,26 @@ fn the_unwind_forgets_the_workspace_removes_it_and_restores_the_source() {
 fn the_unwind_keeps_a_step_that_gained_work_after_creation() {
     let repo = TestRepo::new();
     repo.commit_file("base.txt", "base", "base revision");
-    let before = commit_id(&repo, "@");
 
     let (_dest, txn) = create_and_record(&repo, "feat", "@");
     let SourceProgress::Progressed {
-        step_change: Some(step),
-        ..
+        step: Some(step), ..
     } = txn.source_progress.clone()
     else {
         panic!("setup: the source must have been stepped forward");
     };
-    // Work done in the source after creation lands in the step, because
-    // restoring the source snapshots the working copy on the way past.
+    let step = step.change_id;
+    // The unwind must notice edits still on disk, even without a jj command.
     std::fs::write(repo.root().join("later.txt"), "written after creation").unwrap();
 
     let report = create_unwind::run_unwind(&repo.ctx(), &txn);
 
+    assert_eq!(repo.change_id("default@"), step, "{report}");
     assert_eq!(
-        commit_id(&repo, "\"default\"@"),
-        before,
-        "the source is still restored"
+        std::fs::read_to_string(repo.root().join("later.txt")).unwrap(),
+        "written after creation"
     );
+    assert!(report.to_string().contains("left it alone"), "{report}");
     assert!(
         repo.rev_exists(&format!("present({step})")),
         "the step must survive: abandoning it would discard the user's work"
@@ -4737,16 +4973,6 @@ fn the_unwind_keeps_a_step_that_gained_work_after_creation() {
         repo.jj_query(repo.root(), &step, r#"if(empty, "empty", "has changes")"#),
         "has changes",
         "the user's file must be in the step, which is why it is kept"
-    );
-    let kept = report
-        .steps
-        .iter()
-        .find(|s| s.name == "step revision")
-        .expect("the report must account for the step");
-    assert!(
-        matches!(&kept.outcome, StepOutcome::Skipped(m) if m.contains("no longer empty")),
-        "the report must say why the step was kept: {:?}",
-        kept.outcome
     );
 }
 
@@ -4808,9 +5034,11 @@ fn a_described_workspace_commit_survives_the_no_snapshot_forget() {
     let (progress, added) = operations::create_workspace(
         &repo.ctx(),
         &repo.assessed_default(),
+        &repo.assessed_default(),
         "\"default\"@",
         &leaf,
         "",
+        None,
         None,
     );
     added.unwrap();
@@ -5018,21 +5246,18 @@ fn the_tui_keeps_the_workspace_when_a_pre_start_hook_fails() {
 #[test]
 fn a_bookmark_failure_unwinds_on_the_cli_and_is_only_reported_in_the_tui() {
     let repo = TestRepo::new();
-    let ctx = repo.ctx();
+    let recorder = repo.env.jj_recorder();
+    let ctx = ji::workspace_link::RepoContext::discover_from_with_env(
+        repo.root(),
+        jujutsu::JjEnv::exact(recorder.env_map().clone(), repo.env.tmp_dir().to_path_buf()),
+    )
+    .unwrap();
     repo.commit_file("base.txt", "base", "base revision");
     let before = commit_id(&repo, "@");
     let cfg = Config::default();
-    // A name that survives both ji's conservative pre-dispatch check and the
-    // preflight's quoted lookup, but that jj refuses to parse when creating the
-    // bookmark: a bookmark failure after the add, with no fault injection.
-    // `(` is neither XID_CONTINUE nor one of jj's separators
-    // (jj 0.48.0, `dsl/src/revset.pest:24-29`), and unlike whitespace it is
-    // not something ji can rule out without reimplementing that grammar.
     let dest = repo.tmp().join("feat");
 
-    // Whitespace, by contrast, is refused before anything is dispatched, which
-    // keeps an ordinary mistyped bookmark fully retryable, since a dispatched
-    // failure leaves ji unable to tell what the command did.
+    // ji refuses whitespace before the add, keeping a mistyped name retryable.
     let early = commands::create::create(&create_params(
         &ctx,
         &cfg,
@@ -5040,7 +5265,7 @@ fn a_bookmark_failure_unwinds_on_the_cli_and_is_only_reported_in_the_tui() {
         &repo.tmp().join("early"),
         "bad name",
     ))
-    .expect_err("a name jj cannot parse is refused before the add");
+    .expect_err("whitespace is refused before the add");
     assert!(
         format!("{early:#}").contains("jj can parse"),
         "unexpected error: {early:#}"
@@ -5050,11 +5275,20 @@ fn a_bookmark_failure_unwinds_on_the_cli_and_is_only_reported_in_the_tui() {
         "nothing may be created before that refusal"
     );
 
-    let err = commands::create::create(&create_params(&ctx, &cfg, repo.root(), &dest, "bad(name)"))
-        .expect_err("jj refuses the bookmark name");
+    // Both surfaces reach the bookmark command after a successful add.
+    recorder.respond_times(
+        &["bookmark", "create"],
+        0,
+        2,
+        1,
+        "",
+        "Error: fixture bookmark failure\n",
+    );
+    let err = commands::create::create(&create_params(&ctx, &cfg, repo.root(), &dest, "feat"))
+        .expect_err("bookmark creation fails after the add");
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("create bookmark"),
+        rendered.contains("create bookmark") && rendered.contains("fixture bookmark failure"),
         "the trigger must be named: {rendered}"
     );
     // The destination is **kept**. A dispatched mutation that errored means ji
@@ -5069,7 +5303,8 @@ fn a_bookmark_failure_unwinds_on_the_cli_and_is_only_reported_in_the_tui() {
         "an unproved registration is not forgotten by name"
     );
     assert!(
-        rendered.contains("could not tell whether workspace"),
+        rendered.contains("workspace 'feat' is still registered at ")
+            && rendered.contains("the bookmark creation failed part-way"),
         "and the user is told exactly why: {rendered}"
     );
     assert_eq!(
@@ -5081,12 +5316,15 @@ fn a_bookmark_failure_unwinds_on_the_cli_and_is_only_reported_in_the_tui() {
     // Its own destination: the CLI run above leaves its workspace
     // registered, so reusing that name would collide in the preflight.
     let tui_dest = repo.tmp().join("feat2");
-    let mut params = create_params(&ctx, &cfg, repo.root(), &tui_dest, "bad(name)");
+    let mut params = create_params(&ctx, &cfg, repo.root(), &tui_dest, "feat2");
     params.quiet = true;
     let result = commands::create::create(&params).expect("the TUI keeps the workspace");
     assert!(tui_dest.exists(), "the TUI keeps the workspace");
     assert!(
-        result.warnings.iter().any(|w| w.contains("bookmark")),
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("fixture bookmark failure")),
         "the bookmark failure must be reported, not swallowed: {:?}",
         result.warnings
     );
@@ -5881,6 +6119,7 @@ fn a_user_revset_alias_resolves_in_ji_new_revision() {
         hooks: &hooks,
         quiet: false,
         source_expect: None,
+        contained_in: None,
     })
     .expect("a user alias must resolve as the creation revision");
     assert_eq!(

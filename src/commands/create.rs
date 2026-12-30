@@ -1,13 +1,17 @@
 use anyhow::{Context, Result};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::approvals::{ApprovedHookPlan, Phase, render_line, render_path};
-use crate::jujutsu::WorkspaceRoot;
+use crate::jj_utils::JiDir;
+use crate::jujutsu::{GitRefKind, WorkspaceRoot};
+use crate::state_dir::{IGNORE_ALL, IGNORE_FILE, StateDir};
 use crate::workspace_link::{self, AssessedWorkspace, DirIdentity, RepoContext, WorkspaceIssue};
-use crate::{config, finder_xattrs, hooks, jujutsu, operations};
+use crate::{config, finder_xattrs, hooks, jujutsu, mutation_rev, operations};
 
 use super::create_unwind::{self, CreateFailureReport, CreationTransaction};
 use super::creation_target::PlannedTarget;
+use super::repo_lock::RepoLock;
 use super::types::CreateResult;
 
 /// The value a refused creation is about, when the refusal is the value's
@@ -75,6 +79,27 @@ pub fn refused_input(error: &anyhow::Error) -> Option<CreateInput> {
             .and_then(|report| refused_input(report.trigger()))
     })
 }
+
+/// Where `ji new` puts the workspace.
+#[derive(Clone, Copy, Debug)]
+pub enum Destination<'a> {
+    /// The configured `workspace-path` template.
+    Template,
+    /// An explicit path, which replaces the template.
+    Path(&'a str),
+    /// Inside the workspace `ji` was run from.
+    Nested,
+}
+
+impl<'a> Destination<'a> {
+    /// `path` if there is one, otherwise the template.
+    pub fn from_override(path: Option<&'a str>) -> Self {
+        path.map_or(Self::Template, Self::Path)
+    }
+}
+
+/// Nested workspaces live under `.ji/workspaces/` in the current workspace.
+const NESTED_DIR: [&str; 2] = [".ji", "workspaces"];
 
 /// Owned-data carrier for a deferred `create` invocation (see
 /// `PendingHandoff::Create`). `Config` is cloned out of `App.config` at
@@ -190,7 +215,8 @@ impl SourceExpectation {
 /// directory:
 ///
 /// - `entry_ws_root`: the CLI invocation workspace, or the anchored default
-///   workspace when creation is requested through the TUI.
+///   workspace when creation is requested through the TUI. `revision` is
+///   evaluated here, so `@` is this workspace's commit.
 /// - `source_ws_root`: the workspace the new one branches from. The same as
 ///   the entry workspace on the CLI; the *selected* workspace in the TUI.
 /// - The repository root, which `jj workspace add` runs from: the anchored
@@ -231,6 +257,10 @@ pub struct CreateParams<'a> {
     /// `None`, since its source is the directory it was invoked in, resolved
     /// at that moment.
     pub source_expect: Option<&'a SourceExpectation>,
+    /// The workspace `ws_path` must stay inside, for `ji new --nested`. ji then
+    /// makes the directory for nested workspaces and its ignore file, and
+    /// refuses if anything on the way there leads out of this workspace.
+    pub contained_in: Option<&'a AssessedWorkspace>,
 }
 
 /// The containing workspace's recorded root and any skipped-root advisories.
@@ -427,10 +457,23 @@ pub struct CreationPreflight {
     /// frozen destination. Deleting on the strength of this one could remove an
     /// entry ji did not create.
     pub destination_absent_at_preflight: bool,
-    /// A bookmark of the requested name that already exists. Recorded rather
-    /// than raised here, because the two surfaces treat a bookmark failure
-    /// differently and this is the same failure, found earlier.
-    pub bookmark_taken: bool,
+    /// A bookmark of the requested name that already exists, or a Git branch
+    /// the next live jj command would import as one. Recorded rather than raised here, because the
+    /// two surfaces treat a bookmark failure differently and this is the same
+    /// failure, found earlier.
+    pub bookmark_taken: Option<NameHolder>,
+}
+
+/// What already holds a bookmark name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameHolder {
+    Bookmark,
+    /// Only a Git branch jj has not imported yet, which `jj bookmark list` does
+    /// not show.
+    PendingGitBranch,
+    PendingRemoteBranch(String),
+    /// Deleted locally, still tracked at a remote.
+    TrackedRemote,
 }
 
 /// Refuse predictable failures before the first snapshot.
@@ -539,18 +582,105 @@ pub fn preflight(params: &CreateParams<'_>) -> Result<CreationPreflight> {
         ));
     }
 
+    mutation_rev::refuse_id_shaped_name(params.bookmark)
+        .map_err(|e| input_refusal(CreateInput::Bookmark, e))?;
+
+    // Creation runs live jj commands, and in a colocated workspace those import
+    // pending Git refs, so the name checks below look at them as well as at
+    // jj's bookmarks. One read serves all three checks.
+    let sanitized = params.bookmark.replace('/', "-");
+    let git_refs = jujutsu::pending_git_refs(params.ctx, |r| {
+        mutation_rev::is_id_shaped(&r.name)
+            || (r.kind == GitRefKind::Branch && r.name.replace('/', "-") == sanitized)
+            || (r.kind == GitRefKind::RemoteBranch && r.name == params.bookmark)
+    })
+    .with_context(|| format!("checking bookmark '{}'", params.bookmark))?;
+    mutation_rev::refuse_id_shaped_refs_among(params.ctx, &git_refs)?;
+    // Only local Git branches participate in the sanitized name check.
+    let git_branches: Vec<&str> = git_refs
+        .iter()
+        .filter(|r| r.kind == GitRefKind::Branch)
+        .map(|r| r.name.as_str())
+        .collect();
+
     // A conflicted bookmark of this name is an error from `bookmark_target`,
     // which is the right outcome: ji would be creating a bookmark it cannot
     // reason about.
-    let bookmark_taken = jujutsu::bookmark_target(params.ctx, params.bookmark)
+    let bookmark_taken = if jujutsu::bookmark_target(params.ctx, params.bookmark)
         .with_context(|| format!("checking bookmark '{}'", params.bookmark))?
-        .is_some();
+        .is_some()
+    {
+        Some(NameHolder::Bookmark)
+    } else if git_branches.contains(&params.bookmark) {
+        Some(NameHolder::PendingGitBranch)
+    } else if let Some(branch) = git_refs
+        .iter()
+        .find(|r| r.kind == GitRefKind::RemoteBranch && r.name == params.bookmark)
+    {
+        Some(NameHolder::PendingRemoteBranch(branch.remote.clone()))
+    } else if !crate::jj_utils::resolve_change_id(
+        params.ctx,
+        &format!(
+            "latest(tracked_remote_bookmarks({}))",
+            jujutsu::exact_bookmark_pattern(params.bookmark)
+        ),
+    )
+    .context("checking for tracked remote bookmarks")?
+    .is_empty()
+    {
+        Some(NameHolder::TrackedRemote)
+    } else {
+        None
+    };
+    refuse_shared_workspace_name(params.ctx, params.bookmark, &sanitized, &git_branches)?;
 
     Ok(CreationPreflight {
         attempted_name,
         destination_absent_at_preflight,
         bookmark_taken,
     })
+}
+
+/// Refuse `bookmark` while a different bookmark sanitizes to the same workspace
+/// name: closing the workspace later could not tell which of the two is its
+/// own. `git_branches` are the pending Git branches that sanitize to it.
+fn refuse_shared_workspace_name(
+    ctx: &RepoContext,
+    bookmark: &str,
+    sanitized: &str,
+    git_branches: &[&str],
+) -> Result<()> {
+    let matches = match jujutsu::resolve_singular_bookmark(ctx, sanitized) {
+        Ok(found) => found.into_iter().map(|b| b.name).collect(),
+        Err(e) => {
+            if let Some(ambiguous) = e.downcast_ref::<jujutsu::AmbiguousBookmark>() {
+                ambiguous.names().to_vec()
+            } else if let Some(conflicted) = e
+                .downcast_ref::<jujutsu::ConflictedBookmark>()
+                .filter(|conflicted| conflicted.name() != bookmark)
+            {
+                // Resolving the conflict would not free the name.
+                vec![conflicted.name().to_string()]
+            } else {
+                return Err(e).with_context(|| format!("checking bookmark '{bookmark}'"));
+            }
+        }
+    };
+    // A real bookmark is named first: the user can find it with jj.
+    let other = if let Some(name) = matches.iter().find(|name| *name != bookmark) {
+        format!("existing bookmark '{name}'")
+    } else if let Some(name) = git_branches.iter().find(|name| **name != bookmark) {
+        format!("Git branch '{name}', which jj has not imported yet")
+    } else {
+        return Ok(());
+    };
+    Err(input_refusal(
+        CreateInput::Bookmark,
+        anyhow::anyhow!(
+            "bookmark '{bookmark}' would share the workspace name '{sanitized}' with the {other}; \
+             choose another name"
+        ),
+    ))
 }
 
 /// Undo what creation managed to do, and package the failure with it.
@@ -609,11 +739,12 @@ fn unwind_and_report(
 /// the two roots reach ji through different routes (the CLI's resolved
 /// invocation directory and the TUI's selected row) and can be the same
 /// directory under two spellings.
-/// Returns the deduplicated set to snapshot, plus the source handle, which the
-/// Finder-metadata guard needs by itself.
+/// Returns the deduplicated set to snapshot, plus the entry handle, in which
+/// the revision is evaluated, and the source handle, which the Finder-metadata
+/// guard needs by itself.
 fn assess_involved(
     params: &CreateParams<'_>,
-) -> Result<(Vec<AssessedWorkspace>, AssessedWorkspace)> {
+) -> Result<(Vec<AssessedWorkspace>, AssessedWorkspace, AssessedWorkspace)> {
     // Under an expectation (the TUI), the handles carry their registered
     // names, from the registry read the expectation check makes, so a stale
     // refusal names the workspace rather than its role. The roles stay in
@@ -642,13 +773,18 @@ fn assess_involved(
             .assess_workspace(&name, WorkspaceRoot::Resolved(root))?
         {
             Ok(handle) => Ok(handle),
-            Err(issue) => anyhow::bail!(
-                "the {role} workspace at {} is part of this creation, but {issue}. {} ji will \
-                 not create a workspace from, or alongside, a directory it cannot prove is this \
-                 repository's.",
-                crate::approvals::render_path(root),
-                crate::workspace_link::repair_advice(role, &issue)
-            ),
+            Err(issue) => {
+                // The advice is a command that takes the registered name.
+                let advice = registered_name(params.ctx, root)
+                    .map(|name| workspace_link::repair_advice(&name, &issue) + " ")
+                    .unwrap_or_default();
+                anyhow::bail!(
+                    "the {role} workspace at {} is part of this creation, but {issue}. {advice}ji \
+                     will not create a workspace from, or alongside, a directory it cannot prove \
+                     is this repository's.",
+                    render_path(root)
+                )
+            }
         }
     };
     let entry = assess("entry", params.entry_ws_root)?;
@@ -662,15 +798,32 @@ fn assess_involved(
             render_line(&expect.name)
         );
     }
-    let mut to_snapshot = vec![entry];
-    if !to_snapshot[0].identity().same_object(source.identity()) {
+    let mut to_snapshot = vec![entry.clone()];
+    if !entry.identity().same_object(source.identity()) {
         to_snapshot.push(source.clone());
     }
-    Ok((to_snapshot, source))
+    Ok((to_snapshot, entry, source))
+}
+
+/// The name `root` is registered under. `None` if there is none, or if the
+/// registry cannot be read: this is for advice, and a refusal stands without it.
+fn registered_name(ctx: &RepoContext, root: &Path) -> Option<String> {
+    let wanted = DirIdentity::of_existing(root).ok().flatten();
+    let is_root = |entry: &jujutsu::WorkspaceEntry| {
+        entry.path == root
+            || wanted.as_ref().is_some_and(|wanted| {
+                matches!(DirIdentity::of_existing(&entry.path), Ok(Some(found)) if found.same_object(wanted))
+            })
+    };
+    let entries = jujutsu::list_workspace_entries(ctx).ok()?;
+    entries.into_iter().find(is_root).map(|entry| entry.name)
 }
 
 /// What [`prepare`] established, for [`run`].
 pub struct Prepared {
+    /// Held from before the first check until [`run`] is done with it.
+    lock: RepoLock,
+    entry: AssessedWorkspace,
     source: AssessedWorkspace,
     preflight: CreationPreflight,
     warnings: Vec<String>,
@@ -678,45 +831,78 @@ pub struct Prepared {
 
 /// Execute workspace creation with hooks.
 pub fn create(params: &CreateParams<'_>) -> Result<CreateResult> {
-    run(params, prepare(params)?)
+    let lock = RepoLock::acquire(params.ctx, params.quiet)?;
+    create_locked(params, lock)
 }
 
-/// Creation's first phase: the involved-workspace gate, the preflight, and
-/// the snapshots of the involved workspaces. Nothing is created or
-/// persisted.
+pub(crate) fn create_locked(params: &CreateParams<'_>, lock: RepoLock) -> Result<CreateResult> {
+    run(params, prepare(params, lock)?, || {})
+}
+
+/// Run the involved-workspace gate and preflight under the repository lock.
+/// Nested creation prepares its ignore files before the first snapshot.
 ///
-/// A failed snapshot is a warning, except under `source_expect` (the TUI),
-/// where one that failed because the workspace is stale refuses with the
-/// typed [`super::StaleInvolvedWorkspace`]: the TUI acts on that refusal,
-/// and creating alongside a stale entry workspace would leave its pending
-/// edits behind. Classified from the error's own message chain, so no
-/// further command runs.
-pub fn prepare(params: &CreateParams<'_>) -> Result<Prepared> {
+/// Both surfaces refuse stale workspaces with a typed
+/// [`super::StaleInvolvedWorkspace`] so stale repair cannot displace pending
+/// edits. Classify the snapshot error itself, without another command.
+pub(crate) fn prepare(params: &CreateParams<'_>, lock: RepoLock) -> Result<Prepared> {
     let quiet = params.quiet;
 
     // Before anything is read, snapshotted or written: creation does not go
     // through `prepare_execution_freshness`, so this is its own involved-
     // workspace gate.
-    let (involved, source) = assess_involved(params)?;
+    let (involved, entry, source) = assess_involved(params)?;
+    // The revision is resolved inside the entry workspace, which loads its
+    // config layer; anchoring checked only `default`'s.
+    crate::config_layers::refuse_workspace_layer_shadowing(params.ctx.env(), &[entry.root()])?;
 
     // Everything jj would refuse anyway, refused before the first snapshot.
     let preflight = preflight(params)?;
-    if preflight.bookmark_taken && !quiet {
-        anyhow::bail!("bookmark '{}' already exists", params.bookmark);
+    match preflight.bookmark_taken {
+        Some(NameHolder::Bookmark) if !quiet => {
+            anyhow::bail!("bookmark '{}' already exists", params.bookmark)
+        }
+        Some(NameHolder::PendingGitBranch) if !quiet => anyhow::bail!(
+            "Git branch '{}' already exists, and jj has not imported it yet",
+            params.bookmark
+        ),
+        Some(NameHolder::PendingRemoteBranch(ref remote)) if !quiet => anyhow::bail!(
+            "Git branch '{remote}/{}' has not been imported yet. Run `jj git import` first.",
+            params.bookmark
+        ),
+        Some(NameHolder::TrackedRemote) if !quiet => {
+            // jj 0.48.0, cli/src/commands/bookmark/create.rs:73-84.
+            let name = jujutsu::bookmark_symbol(params.bookmark);
+            let pattern = if jujutsu::plain_bookmark(params.bookmark) {
+                jujutsu::shell_quote_word(params.bookmark)
+            } else {
+                jujutsu::shell_quote_word(&jujutsu::exact_bookmark_pattern(params.bookmark))
+            };
+            anyhow::bail!(
+                "Tracked remote bookmarks exist for deleted bookmark: {name}\n\
+                 Use `jj bookmark set` to recreate the local bookmark. Run `jj bookmark untrack \
+                 {pattern}` to disassociate them."
+            )
+        }
+        _ => {}
+    }
+
+    // An unfinished ignore file would itself be tracked by the first snapshot.
+    if let Some(workspace) = params.contained_in {
+        prepare_nested_dir(params.ctx, workspace)?;
     }
 
     // Best-effort snapshots of both live workspaces before the Finder-metadata
     // capture, so `jj file list` (the capture's enumeration) sees files that
     // are on disk but not yet in `@` (a Finder alias just dropped on the
-    // source, for instance). Deduplicated by identity above. A failed snapshot
-    // is reported, not fatal: capture reads the disk regardless, so it only
-    // shrinks the tracked list. The identity check is not best-effort and
-    // stays fatal.
+    // source, for instance). Deduplicated by identity above. Staleness and
+    // identity errors refuse. Other snapshot failures shrink the tracked
+    // list and are reported as warnings.
     let mut warnings: Vec<String> = Vec::new();
     for workspace in &involved {
         params.ctx.ensure_workspace(workspace)?;
         if let Err(e) = jujutsu::snapshot_ws(params.ctx, workspace) {
-            if params.source_expect.is_some() && jujutsu::error_chain_is_stale(&e) {
+            if jujutsu::error_chain_is_stale(&e) {
                 return Err(super::StaleInvolvedWorkspace::new(
                     workspace.name(),
                     workspace.root(),
@@ -731,6 +917,8 @@ pub fn prepare(params: &CreateParams<'_>) -> Result<Prepared> {
         }
     }
     Ok(Prepared {
+        lock,
+        entry,
         source,
         preflight,
         warnings,
@@ -741,23 +929,52 @@ pub fn prepare(params: &CreateParams<'_>) -> Result<Prepared> {
 /// `source_expect` the captured source is revalidated first (registration,
 /// root, `.jj` identity and change id), since the approval store can be
 /// written between the two phases.
-pub fn run(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResult> {
-    let outcome = run_inner(params, prepared);
+///
+/// The repository lock is released while hooks run: they can take minutes, and can
+/// run ji themselves. It is taken again to undo a creation whose hook failed.
+/// The TUI records its undo boundary at release. A hook can itself run ji,
+/// so the operation head after hooks is no longer this creation's.
+pub(crate) fn run(
+    params: &CreateParams<'_>,
+    prepared: Prepared,
+    before_release: impl FnOnce(),
+) -> Result<CreateResult> {
+    let Prepared {
+        lock,
+        entry,
+        source,
+        preflight,
+        warnings,
+    } = prepared;
+    // Keep the guard through any final export, including one after an unwind.
+    let mut lock = Some(lock);
+    let outcome = run_inner(
+        params,
+        &mut lock,
+        &entry,
+        source,
+        preflight,
+        warnings,
+        before_release,
+    );
     super::attach_git_export(params.ctx, outcome)
 }
 
-fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResult> {
+fn run_inner(
+    params: &CreateParams<'_>,
+    lock: &mut Option<RepoLock>,
+    entry: &AssessedWorkspace,
+    source: AssessedWorkspace,
+    preflight: CreationPreflight,
+    mut warnings: Vec<String>,
+    before_release: impl FnOnce(),
+) -> Result<CreateResult> {
     let config = params.config;
     let quiet = params.quiet;
     let repo_root = params.ctx.root();
     if let Some(expect) = params.source_expect {
         expect.verify(params.ctx)?;
     }
-    let Prepared {
-        source,
-        preflight,
-        mut warnings,
-    } = prepared;
 
     // The source alone is what the Finder-metadata guard covers (the entry
     // workspace is snapshotted, not materialized), so it is captured under its
@@ -776,11 +993,14 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
         config.preserve_finder_xattrs,
     )?;
 
-    // Resolve and freeze the destination. Nothing is written yet: this only
-    // decides where `jj workspace add` is allowed to create, and which parent
+    // Resolve and freeze the destination. This writes nothing: it only decides
+    // where `jj workspace add` is allowed to create, and which parent
     // directories ji must make to get there.
     let planned = PlannedTarget::plan(repo_root, params.ws_path)?;
     let ws_path = planned.destination().to_path_buf();
+    if let Some(workspace) = params.contained_in {
+        ensure_contained(workspace, &ws_path)?;
+    }
     let ws_path = ws_path.as_path();
 
     // From here on creation can leave the repository half-changed, so what it
@@ -863,16 +1083,28 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
     }
     let (source_progress, added) = operations::create_workspace(
         params.ctx,
+        entry,
         &source_capture[0],
         params.revision,
         txn.destination.as_ref().expect("ji created the leaf"),
         params.msg,
         config.ji_author.as_deref(),
+        params.contained_in,
     );
     txn.source_progress = source_progress;
-    match added {
-        Ok(()) => txn.workspace_added = true,
+    let undo_start = match added {
+        Ok(start) => start,
         Err(e) => {
+            // Neither an initial snapshot refusal nor a destination collision
+            // can have registered anything, even at our own path.
+            if refused_input(&e) == Some(CreateInput::Destination)
+                || e.downcast_ref::<jujutsu::JjCommandError>()
+                    .is_some_and(jujutsu::JjCommandError::sibling_operation)
+            {
+                txn.registration = create_unwind::RegistrationEvidence::Unknown(
+                    "jj refused the creation before adding the workspace".into(),
+                );
+            }
             // Both surfaces unwind through `jj workspace add` and stop: this is
             // the one phase where the TUI is as transactional as the CLI,
             // because nothing downstream of it has happened yet.
@@ -886,7 +1118,8 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
                 &source_capture,
             ));
         }
-    }
+    };
+    txn.workspace_added = true;
 
     // jj filled the retained leaf. Attachment alone is insufficient: another
     // workspace of this repository could now occupy the same pathname.
@@ -908,6 +1141,10 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
                 retained.same_identity(destination.identity()),
                 "destination identity continuity failed after workspace add"
             );
+            // The checkout can take long enough for a directory to be moved.
+            if let Some(workspace) = params.contained_in {
+                ensure_contained(workspace, ws_path)?;
+            }
             Ok(destination)
         });
     // Registration evidence is captured only after identity continuity passes.
@@ -933,6 +1170,8 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
         &preflight.attempted_name,
         &destination.retained(),
     );
+
+    let bookmark_target = txn.registration.bookmark(params.bookmark);
 
     // Resolve the stale state the step-forward via --ignore-working-copy left
     // in the source. A failure is reported on both surfaces and fatal on
@@ -1023,7 +1262,7 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
         }
     }
     match bookmark_result {
-        Ok(()) => txn.bookmark_created = Some(bookmark.to_string()),
+        Ok(()) => txn.bookmark_created = Some(bookmark_target),
         Err(e) if !quiet => {
             return Err(unwind_and_report(
                 params.ctx,
@@ -1074,6 +1313,8 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
             // The hook boundary: past here ji no longer controls what moves, so
             // the evidence is frozen rather than refreshed.
             txn.registration = txn.registration.clone().sealed();
+            before_release();
+            drop(lock.take());
             let pre_result = hooks::run_blocking(
                 params.ctx,
                 &destination,
@@ -1085,6 +1326,21 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
             match pre_result {
                 Ok(()) => {}
                 Err(e) if !quiet => {
+                    // A hook can leave the repository changed, and the wait
+                    // itself can change what is safe to remove. Reopen and
+                    // prove the repository before taking any more evidence.
+                    match RepoLock::acquire(params.ctx, quiet) {
+                        Ok(guard) => *lock = Some(guard),
+                        Err(why) => {
+                            return Err(create_unwind::retained_after_lock_failure(
+                                &txn,
+                                e.context("pre-start hook"),
+                                why,
+                                warnings,
+                                &errors,
+                            ));
+                        }
+                    }
                     // Retryability and hook output pull in opposite directions,
                     // and the comparison is what lets both hold: a hook that
                     // failed without changing anything leaves a removable
@@ -1136,12 +1392,16 @@ fn run_inner(params: &CreateParams<'_>, prepared: Prepared) -> Result<CreateResu
                 &source_capture,
             ));
         }
-        Err(e) => warnings.push(format!(
-            "could not build hook variables ({e:#}); templates and hooks were skipped"
-        )),
+        Err(e) => {
+            warnings.push(format!(
+                "could not build hook variables ({e:#}); templates and hooks were skipped"
+            ));
+            before_release();
+        }
     }
 
     Ok(CreateResult {
+        undo_start,
         workspace_name: ws_name,
         workspace_path: ws_path.to_path_buf(),
         errors,
@@ -1179,6 +1439,107 @@ pub fn resolve_workspace_path(
         },
     )?;
     Ok(resolved)
+}
+
+/// Where `ji new --nested` puts the workspace for `bookmark`:
+/// `<workspace>/.ji/workspaces/<leaf>`. Writes nothing.
+///
+/// The leaf is the last component of the expanded `workspace-path` template when
+/// that component names the bookmark, so the bookmark can be derived from the
+/// workspace name as usual ([`hooks::derive_bookmark_from_ws_name`] makes the
+/// same test). Otherwise it is the bookmark itself, with each `/` replaced.
+///
+/// Refuses a symlink at `.ji` or `.ji/workspaces`, even one that stays inside
+/// the workspace: the ignore file would not hide a tracked link.
+pub fn resolve_nested_path(
+    ctx: &RepoContext,
+    config: &config::Config,
+    repo_name: &str,
+    bookmark: &str,
+    workspace: &AssessedWorkspace,
+) -> Result<PathBuf> {
+    let sanitized = bookmark.replace('/', "-");
+    let name = hooks::workspace_name_pattern(ctx, &config.workspace_path, repo_name)
+        .map(|pattern| pattern.replace("{{ bookmark }}", &sanitized))
+        .unwrap_or(sanitized);
+    let leaf = Path::new(&name)
+        .file_name()
+        .with_context(|| format!("no workspace name can be made from bookmark '{bookmark}'"))?;
+    let path = ensure_real_dirs(workspace, &NESTED_DIR.map(OsStr::new))?.join(leaf);
+    validate_resolved_path(&path, ctx.root(), None)?;
+    Ok(path)
+}
+
+/// Make the directory that holds `workspace`'s nested workspaces, with an ignore
+/// file that hides them from version control.
+///
+/// That file is separate from the one in `.ji`, which the user may have changed.
+/// It is ji's if it holds nothing but ji's rule, more than once if two processes
+/// both completed it. Any other content is the user's, and refused.
+fn prepare_nested_dir(ctx: &RepoContext, workspace: &AssessedWorkspace) -> Result<()> {
+    let ignore = OsStr::new(IGNORE_FILE);
+    let target = JiDir::Workspace(ctx, workspace);
+    let dir = StateDir::open(&target)?.subdir(OsStr::new(NESTED_DIR[1]))?;
+    if dir.create_new(ignore, IGNORE_ALL)? {
+        return Ok(());
+    }
+    let mut found = dir.read(ignore)?;
+    if found.as_ref().is_some_and(Vec::is_empty) {
+        // Another process has not written it yet, or never will.
+        dir.fill_if_empty(ignore, IGNORE_ALL)?;
+        found = dir.read(ignore)?;
+    }
+    let ours = found.is_some_and(|bytes| {
+        let lines = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        lines.split(|byte| *byte == b'\n').all(|line| line == b"/*")
+    });
+    anyhow::ensure!(
+        ours,
+        "{} must hold only the line `/*`, which hides nested workspaces from version control; \
+         move it away, and ji will create its own",
+        render_path(&dir.path().join(ignore))
+    );
+    Ok(())
+}
+
+/// Refuse unless `destination` is a nested workspace's path in `workspace` and
+/// nothing on the way leads out of it.
+///
+/// jj creates the workspace by pathname, so a directory that was moved away and
+/// replaced with a link would send the files elsewhere.
+pub(crate) fn ensure_contained(workspace: &AssessedWorkspace, destination: &Path) -> Result<()> {
+    let leaf = destination.file_name().unwrap_or_default();
+    let [state, nested] = NESTED_DIR.map(OsStr::new);
+    let expected = ensure_real_dirs(workspace, &[state, nested, leaf])?;
+    anyhow::ensure!(
+        destination == expected,
+        "{} is not directly inside {}",
+        render_path(destination),
+        render_path(expected.parent().unwrap_or(&expected))
+    );
+    Ok(())
+}
+
+/// The path of `components` below `workspace`. Refuses unless each directory on
+/// the way, the last included, is absent or a real one, not a symlink to one.
+fn ensure_real_dirs(workspace: &AssessedWorkspace, components: &[&OsStr]) -> Result<PathBuf> {
+    let mut path = workspace.identity().path().to_path_buf();
+    for component in components {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(entry) if entry.is_dir() => {}
+            Ok(entry) if entry.is_symlink() => anyhow::bail!(
+                "{} is a symbolic link; replace it with a directory",
+                render_path(&path)
+            ),
+            Ok(_) => anyhow::bail!("{} is not a directory", render_path(&path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", render_path(&path)));
+            }
+        }
+    }
+    Ok(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,6 +1703,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failure_to_retake_the_repo_lock_keeps_everything() {
+        use crate::approvals::{Approvals, Gate, gate};
+
+        let fixture = refusal_fixture();
+        let mut config = config::Config::default();
+        config.pre_start.insert("fail".into(), "false".into());
+        let mut approved = Approvals::default();
+        approved.approve("repo", ["false".to_string()]);
+        let Gate::Approved(hooks) = gate(&config, "repo", &approved) else {
+            panic!("hook approved")
+        };
+        let destination = fixture.env.path().join("kid");
+        let params = CreateParams {
+            ctx: &fixture.ctx,
+            config: &config,
+            repo_name: "repo",
+            bookmark: "feat",
+            revision: "@",
+            entry_ws_root: &fixture.source,
+            source_ws_root: &fixture.source,
+            ws_path: &destination,
+            msg: "",
+            hooks: &hooks,
+            quiet: false,
+            source_expect: None,
+            contained_in: None,
+        };
+        let lock = RepoLock::acquire(params.ctx, false).unwrap();
+        let prepared = prepare(&params, lock).unwrap();
+        super::super::repo_lock::TRY_ERROR.set(Some(rustix::io::Errno::IO));
+        let error = run(&params, prepared, || {}).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(destination.join("work").is_file(), "{text}");
+        let read = |rev: &str, template: &str| {
+            fixture.env.jj(
+                fixture.ctx.root(),
+                &[
+                    "--ignore-working-copy",
+                    "log",
+                    "--no-graph",
+                    "--revision",
+                    rev,
+                    "--template",
+                    template,
+                ],
+            )
+        };
+        assert_eq!(read("kid@", "change_id"), read("feat", "change_id"));
+        assert_eq!(
+            read("source@", "description.first_line()"),
+            "(ji::step-forward)"
+        );
+        for detail in [
+            "pre-start/fail failed",
+            "locking the repository",
+            "registration",
+            "kid",
+            "bookmark 'feat'",
+            destination.to_str().unwrap(),
+            &read("source@", "change_id"),
+        ] {
+            assert!(text.contains(detail), "missing {detail}: {text}");
+        }
+    }
+
     fn creation_op_log(fixture: &RefusalFixture) -> String {
         fixture.env.jj(
             &fixture.other,
@@ -1398,6 +1825,7 @@ mod tests {
             hooks: &hooks,
             quiet,
             source_expect: None,
+            contained_in: None,
         })
         .expect_err("creation must refuse the repointed source")
     }
@@ -1423,7 +1851,7 @@ mod tests {
     fn assess_with(
         fixture: &RefusalFixture,
         expect: Option<&SourceExpectation>,
-    ) -> Result<(Vec<AssessedWorkspace>, AssessedWorkspace)> {
+    ) -> Result<(Vec<AssessedWorkspace>, AssessedWorkspace, AssessedWorkspace)> {
         let config = config::Config::default();
         let hooks = ApprovedHookPlan::default();
         assess_involved(&CreateParams {
@@ -1439,6 +1867,7 @@ mod tests {
             hooks: &hooks,
             quiet: true,
             source_expect: expect,
+            contained_in: None,
         })
     }
 
@@ -1453,27 +1882,30 @@ mod tests {
     ) -> Result<Prepared> {
         let config = config::Config::default();
         let hooks = ApprovedHookPlan::default();
-        prepare(&CreateParams {
-            ctx: &fixture.ctx,
-            config: &config,
-            repo_name: "repo",
-            bookmark: "feat",
-            revision: &fixture.revision,
-            entry_ws_root: fixture.ctx.root(),
-            source_ws_root: &fixture.source,
-            ws_path: &fixture.env.path().join("new"),
-            msg: "",
-            hooks: &hooks,
-            quiet: true,
-            source_expect: expect,
-        })
+        let lock = RepoLock::acquire(&fixture.ctx, true)?;
+        prepare(
+            &CreateParams {
+                ctx: &fixture.ctx,
+                config: &config,
+                repo_name: "repo",
+                bookmark: "feat",
+                revision: &fixture.revision,
+                entry_ws_root: fixture.ctx.root(),
+                source_ws_root: &fixture.source,
+                ws_path: &fixture.env.path().join("new"),
+                msg: "",
+                hooks: &hooks,
+                quiet: true,
+                source_expect: expect,
+                contained_in: None,
+            },
+            lock,
+        )
     }
 
-    /// Under an expectation (the TUI), a stale involved workspace refuses
-    /// with the typed error, named as registered, before anything is
-    /// created; without one (the CLI) it stays a warning.
+    /// Both surfaces refuse stale workspaces before creating anything.
     #[test]
-    fn a_stale_involved_workspace_refuses_only_under_an_expectation() {
+    fn a_stale_involved_workspace_refuses_with_or_without_an_expectation() {
         let fixture = refusal_fixture();
         let expect = source_expectation(&fixture);
         // Rewrite `default@` from the source workspace: the entry is stale.
@@ -1492,14 +1924,17 @@ mod tests {
             "{stale}"
         );
 
-        let prepared = prepare_with(&fixture, None).expect("the CLI keeps going");
+        let Err(error) = prepare_with(&fixture, None) else {
+            panic!("a stale entry must refuse on the CLI");
+        };
+        let stale = error
+            .downcast_ref::<super::super::StaleInvolvedWorkspace>()
+            .unwrap();
+        assert!(stale.to_string().contains("jj workspace update-stale"));
         assert!(
-            prepared
-                .warnings
-                .iter()
-                .any(|w| w.contains("could not snapshot")),
-            "{:?}",
-            prepared.warnings
+            stale
+                .to_string()
+                .contains(&fixture.ctx.root().display().to_string())
         );
     }
 
@@ -1549,7 +1984,7 @@ mod tests {
     fn a_source_that_still_matches_its_expectation_is_involved() {
         let fixture = refusal_fixture();
         let expect = source_expectation(&fixture);
-        let (_, source) = assess_with(&fixture, Some(&expect)).expect("nothing changed");
+        let (_, _, source) = assess_with(&fixture, Some(&expect)).expect("nothing changed");
         assert_eq!(source.root(), fixture.source);
     }
 
@@ -1628,6 +2063,7 @@ mod tests {
             hooks: &hooks,
             quiet: true,
             source_expect: Some(&expect),
+            contained_in: None,
         })
         .expect_err("the root is the entry, not the expected source");
         let text = format!("{error:#}");
@@ -1677,13 +2113,62 @@ mod tests {
         );
     }
 
+    /// The TUI passes `default` as the entry and the selected workspace as the
+    /// source: a typed `@` is `default`'s commit, whichever source is stepped.
+    #[test]
+    fn the_tui_route_evaluates_a_typed_at_sign_in_default() {
+        let fixture = refusal_fixture();
+        let root = fixture.ctx.root().to_path_buf();
+        std::fs::write(root.join("default"), b"default work\n").unwrap();
+        fixture
+            .env
+            .jj(&root, &["describe", "--message", "default work"]);
+        let change = |revset: &str| {
+            fixture.env.jj(
+                &root,
+                &[
+                    "log",
+                    "--no-graph",
+                    "--revision",
+                    revset,
+                    "--template",
+                    "change_id",
+                ],
+            )
+        };
+        let default = change("default@");
+        assert_ne!(default, fixture.revision);
+        let config = config::Config {
+            ji_author: None,
+            ..config::Config::default()
+        };
+        let hooks = ApprovedHookPlan::default();
+        create(&CreateParams {
+            ctx: &fixture.ctx,
+            config: &config,
+            repo_name: "repo",
+            bookmark: "feat",
+            revision: "@",
+            entry_ws_root: fixture.ctx.root(),
+            source_ws_root: &fixture.source,
+            ws_path: &fixture.env.path().join("feat"),
+            msg: "new workspace",
+            hooks: &hooks,
+            quiet: true,
+            source_expect: None,
+            contained_in: None,
+        })
+        .expect("the workspace is created");
+        assert_eq!(change("feat@-"), default);
+    }
+
     #[test]
     fn a_leaf_filled_before_the_add_is_retained() {
         let mut fixture = refusal_fixture();
         let destination = fixture.env.path().join("feat");
         let path = destination.clone();
         fixture.ctx.set_phase_hook(move |n| {
-            if n == 18 {
+            if n == 22 {
                 assert!(path.is_dir(), "ji must already own an empty leaf");
                 std::fs::write(path.join("keep"), b"concurrent work").unwrap();
             }
@@ -1711,7 +2196,7 @@ mod tests {
         let path = destination.clone();
         let saved = fixture.env.path().join("saved-leaf");
         fixture.ctx.set_phase_hook(move |n| {
-            if n == 18 {
+            if n == 22 {
                 std::fs::rename(&path, &saved).expect("ji must have created the leaf");
                 std::fs::create_dir(&path).unwrap();
             }
@@ -1753,8 +2238,8 @@ mod tests {
         let path = destination.clone();
         let saved = fixture.env.path().join("saved-feat");
         fixture.ctx.set_phase_hook(move |n| {
-            // 20 assesses the destination after the add (see the CLI test).
-            if n == 20 {
+            // 28 assesses the destination after the add (see the CLI test).
+            if n == 28 {
                 std::fs::rename(&path, &saved).unwrap();
                 std::fs::rename(&replacement, &path).unwrap();
             }
@@ -1817,11 +2302,12 @@ mod tests {
         for quiet in [false, true] {
             let mut fixture = refusal_fixture();
             let destination = fixture.env.path().join("parents/nested/feat");
-            // 0–1 assess entry/source; 2–3 preflight registry/bookmark;
-            // 4–5 source check/snapshot; 6–7 capture check/file listing;
-            // 8–9 captured file stat/open; 10 pre-add check refuses;
-            // 11 unwind registry read; 12 metadata restore recheck refuses.
-            let fired = refuse_creation_at(&mut fixture, 10);
+            // 0 repository lock; 1–2 assess entry/source; 3–8 preflight registry, Git directory,
+            // id-named refs, bookmark, tracked remotes, shared name;
+            // 9–10 source check/snapshot; 11–12 capture check/file listing;
+            // 13–14 captured file stat/open; 15 pre-add check refuses;
+            // 16 unwind registry read; 17 metadata restore recheck refuses.
+            let fired = refuse_creation_at(&mut fixture, 15);
             let error = run_refused_creation(&fixture, &destination, quiet);
             let report = error
                 .downcast_ref::<CreateFailureReport>()
@@ -1838,8 +2324,8 @@ mod tests {
             );
             assert!(!destination.parent().unwrap().exists());
             assert!(!fixture.env.path().join("parents").exists());
-            assert_eq!(*fired.lock().unwrap(), vec![10]);
-            assert_eq!(fixture.ctx.proofs_taken(), 13);
+            assert_eq!(*fired.lock().unwrap(), vec![15]);
+            assert_eq!(fixture.ctx.proofs_taken(), 18);
         }
     }
 
@@ -1848,16 +2334,18 @@ mod tests {
         let mut fixture = refusal_fixture();
         let destination = fixture.env.path().join("feat");
         let other_before = creation_op_log(&fixture);
-        // 0–10 as above, with the pre-add check passing; 11 resolves the
-        // user's revision; 12–14 classify and resolve the nontrivial branch;
-        // 15–18 snapshot, capture source commit, step, and read back; 19 add;
-        // 20 assess destination; 21 registry; 22–24 read the one op-head
-        // marker (directory, entry, end); 25 refuses.
-        // Unwind: 26–28 read op heads, 29 verify registry, 30–32 re-read op
-        // heads, 33 read registry, 34 forget builder, 35 fresh root lookup,
-        // 36 verify source ownership, 37 stale-repair builder refuses,
-        // and 38 metadata restore refuses.
-        let fired = refuse_creation_at(&mut fixture, 25);
+        // 0–15 as above, with the pre-add check passing; 16 resolves the
+        // user's revision; 17–19 classify and resolve the nontrivial branch;
+        // 20–21 snapshot and capture source commit, 22–24 read the undo
+        // head, 25–26 step and read back, 27 add, 28 assess destination,
+        // 29 registry, 30–32 read the op-head marker, 33 refuses.
+        // Unwind: 34–36 read op heads, 37 verify registry, 38–40 re-read op
+        // heads, 41 read registry, 42 forget builder, 43 fresh root lookup,
+        // 44–46 locate the repository and its Git directory, then read the
+        // registry, before the destination's recursive delete, 47 verify
+        // source ownership, 48 commit read refuses, and 49 metadata restore
+        // refuses.
+        let fired = refuse_creation_at(&mut fixture, 33);
         let error = run_refused_creation(&fixture, &destination, false);
         let report = error
             .downcast_ref::<CreateFailureReport>()
@@ -1875,7 +2363,7 @@ mod tests {
             steps.iter().any(|step| step.name == "source"
                 && matches!(
                     &step.outcome, create_unwind::StepOutcome::Failed(message)
-                        if message.contains("resolving its staleness failed: workspace source at ")
+                        if message.contains("workspace source at ")
                             && message.contains("belongs to a different repository")
                 )),
             "{report}"
@@ -1892,10 +2380,10 @@ mod tests {
             ],
         );
         assert!(!names.lines().any(|name| name == "feat"));
-        assert_eq!(*fired.lock().unwrap(), vec![25]);
+        assert_eq!(*fired.lock().unwrap(), vec![33]);
         // The unwind dispatched forget; its finalizer also proves the anchor
         // before asking jj whether it is colocated (this fixture is not).
-        assert_eq!(fixture.ctx.proofs_taken(), 40);
+        assert_eq!(fixture.ctx.proofs_taken(), 51);
         assert_eq!(creation_op_log(&fixture), other_before);
     }
 
@@ -1924,8 +2412,8 @@ mod tests {
             );
             let destination = fixture.env.path().join("feat");
             let other_before = creation_op_log(&fixture);
-            // Same 0–25 sequence as the CLI test; no unwind or restore follows.
-            let fired = refuse_creation_at(&mut fixture, 25);
+            // Same 0–33 sequence as the CLI test; no unwind or restore follows.
+            let fired = refuse_creation_at(&mut fixture, 33);
             let error = run_refused_creation(&fixture, &destination, true);
             assert!(
                 error.downcast_ref::<CreateFailureReport>().is_none(),
@@ -1960,8 +2448,8 @@ mod tests {
                 ],
             );
             assert!(names.lines().any(|name| name == "feat"));
-            assert_eq!(*fired.lock().unwrap(), vec![25]);
-            assert_eq!(fixture.ctx.proofs_taken(), 26);
+            assert_eq!(*fired.lock().unwrap(), vec![33]);
+            assert_eq!(fixture.ctx.proofs_taken(), 34);
             assert_eq!(creation_op_log(&fixture), other_before);
         }
     }
@@ -2039,6 +2527,103 @@ mod tests {
     #[test]
     fn normalize_root_dotdot_noop() {
         assert_eq!(normalize_path(Path::new("/../b")), PathBuf::from("/b"));
+    }
+
+    // -- resolve_nested_path --
+
+    #[test]
+    fn nested_leaf_follows_the_template() {
+        let fixture = refusal_fixture();
+        let workspace = fixture
+            .ctx
+            .assess_workspace("source", WorkspaceRoot::Resolved(&fixture.source))
+            .unwrap()
+            .unwrap();
+        let resolve = |template: &str, bookmark: &str| {
+            let config = config::Config {
+                workspace_path: template.to_string(),
+                ..config::Config::default()
+            };
+            resolve_nested_path(&fixture.ctx, &config, "repo", bookmark, &workspace)
+        };
+        let nested = fixture
+            .source
+            .canonicalize()
+            .unwrap()
+            .join(".ji/workspaces");
+        for (template, bookmark, leaf) in [
+            ("../{{ repo }}.{{ bookmark }}", "feat", "repo.feat"),
+            ("{{ home }}/w/{{ repo }}/{{ bookmark }}", "a/b", "a-b"),
+            ("../{{ bookmark }}/ws", "a/b", "a-b"),
+            ("../{{ bookmark }}/", "feat", "feat"),
+            ("../prefix-{{ bookmark }}/", "feat", "prefix-feat"),
+        ] {
+            assert_eq!(
+                resolve(template, bookmark).unwrap(),
+                nested.join(leaf),
+                "{template} for {bookmark}"
+            );
+        }
+        let error = resolve("../{{ bookmark }}", "..").unwrap_err();
+        assert!(error.to_string().contains("no workspace name"), "{error:#}");
+        assert!(!fixture.source.join(".ji").exists(), "nothing is written");
+    }
+
+    /// jj's checkout can take long enough for the directory to be moved.
+    #[test]
+    fn a_nested_directory_moved_out_during_the_add_is_refused() {
+        let mut fixture = refusal_fixture();
+        let nested = fixture.source.join(".ji/workspaces");
+        // As deep as the original, so the relative link to the repository still works.
+        let (inside, outside) = (nested.clone(), fixture.env.path().join("a/b/outside"));
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        // The first proof that finds a filled workspace comes right after the add.
+        fixture.ctx.set_phase_hook(move |_| {
+            if inside.join("feat/.jj").exists() && !outside.exists() {
+                std::fs::rename(&inside, &outside).unwrap();
+                std::os::unix::fs::symlink(&outside, &inside).unwrap();
+            }
+        });
+        let workspace = fixture
+            .ctx
+            .assess_workspace("source", WorkspaceRoot::Resolved(&fixture.source))
+            .unwrap()
+            .unwrap();
+        let config = config::Config::default();
+        let hooks = ApprovedHookPlan::default();
+        let error = create(&CreateParams {
+            ctx: &fixture.ctx,
+            config: &config,
+            repo_name: "repo",
+            bookmark: "feat",
+            revision: "@",
+            entry_ws_root: &fixture.source,
+            source_ws_root: &fixture.source,
+            ws_path: &nested.join("feat"),
+            msg: "",
+            hooks: &hooks,
+            quiet: false,
+            source_expect: None,
+            contained_in: Some(&workspace),
+        })
+        .expect_err("the workspace is outside its parent");
+
+        let report = error
+            .downcast_ref::<CreateFailureReport>()
+            .expect("the creation is undone");
+        assert!(
+            report.trigger().to_string().contains("is a symbolic link"),
+            "{report}"
+        );
+        assert!(
+            report
+                .unwind()
+                .steps
+                .iter()
+                .any(|step| step.name == "source"
+                    && matches!(step.outcome, create_unwind::StepOutcome::Done(_))),
+            "{report}"
+        );
     }
 
     // -- validate_resolved_path --
@@ -2181,6 +2766,7 @@ mod tests {
             hooks: &hooks,
             quiet: true,
             source_expect: None,
+            contained_in: None,
         })
         .expect_err("the creation must be refused")
     }
@@ -2248,6 +2834,90 @@ mod tests {
             "{bookmark:#}"
         );
         assert_eq!(bookmark.chain().count(), 1);
+
+        fixture.env.jj(
+            fixture.ctx.root(),
+            &["bookmark", "create", "--revision", "@", "feat-x"],
+        );
+        let shaped = failed_creation(
+            &fixture,
+            &fixture.env.path().join("fresh"),
+            &fixture.revision,
+            &"k".repeat(32),
+        );
+        assert_eq!(refused_input(&shaped), Some(CreateInput::Bookmark));
+
+        let shared = failed_creation(
+            &fixture,
+            &fixture.env.path().join("fresh"),
+            &fixture.revision,
+            "feat/x",
+        );
+        assert_eq!(refused_input(&shared), Some(CreateInput::Bookmark));
+        assert_eq!(
+            format!("{shared:#}"),
+            "bookmark 'feat/x' would share the workspace name 'feat-x' with the existing \
+             bookmark 'feat-x'; choose another name"
+        );
+    }
+
+    /// Resolving the conflict would not free the name, so the refusal is the
+    /// shared-name one. A conflicted bookmark of the requested name itself
+    /// still says to resolve it.
+    #[test]
+    fn a_conflicted_bookmark_sharing_the_workspace_name_is_another_bookmark() {
+        let fixture = refusal_fixture();
+        let root = fixture.ctx.root();
+        fixture
+            .env
+            .jj(root, &["bookmark", "create", "--revision", "@", "feat-x"]);
+        let before = fixture.env.jj(
+            root,
+            &[
+                "op",
+                "log",
+                "--no-graph",
+                "--limit",
+                "1",
+                "--template",
+                "id",
+            ],
+        );
+        fixture.env.jj(
+            root,
+            &[
+                "bookmark",
+                "set",
+                "--revision",
+                &fixture.revision,
+                "--allow-backwards",
+                "feat-x",
+            ],
+        );
+        fixture.env.jj(
+            root,
+            &[
+                &format!("--at-operation={before}"),
+                "bookmark",
+                "delete",
+                "feat-x",
+            ],
+        );
+        fixture.env.jj(root, &["status"]);
+
+        let destination = fixture.env.path().join("fresh");
+        let shared = failed_creation(&fixture, &destination, &fixture.revision, "feat/x");
+        assert_eq!(refused_input(&shared), Some(CreateInput::Bookmark));
+        assert_eq!(
+            format!("{shared:#}"),
+            "bookmark 'feat/x' would share the workspace name 'feat-x' with the existing \
+             bookmark 'feat-x'; choose another name"
+        );
+        let same = failed_creation(&fixture, &destination, &fixture.revision, "feat-x");
+        assert!(
+            format!("{same:#}").contains("bookmark 'feat-x' is conflicted; resolve it"),
+            "{same:#}"
+        );
     }
 
     #[test]
@@ -2270,7 +2940,7 @@ mod tests {
         let destination = fixture.env.path().join("feat");
         let path = destination.clone();
         fixture.ctx.set_phase_hook(move |n| {
-            if n == 18 {
+            if n == 22 {
                 std::fs::write(path.join("keep"), b"concurrent work").unwrap();
             }
         });
@@ -2306,7 +2976,7 @@ mod tests {
         let path = destination.clone();
         let saved = fixture.env.path().join("saved-leaf");
         fixture.ctx.set_phase_hook(move |n| {
-            if n == 18 {
+            if n == 22 {
                 std::fs::rename(&path, &saved).expect("ji must have created the leaf");
                 std::fs::create_dir(&path).unwrap();
             }
@@ -2359,7 +3029,7 @@ mod tests {
         let destination = fixture.env.path().join("feat");
         let path = destination.clone();
         fixture.ctx.set_phase_hook(move |n| {
-            if n == 18 {
+            if n == 22 {
                 std::fs::write(path.join("keep"), b"concurrent work").unwrap();
             }
         });

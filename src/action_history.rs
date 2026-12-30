@@ -1,10 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::jj_utils::JiDir;
 use crate::jujutsu::OpHeadId;
-use crate::workspace_link::RepoContext;
+use crate::state_dir::StateDir;
+use crate::workspace_link::{RepoContext, is_identity_refusal};
+
+/// The history's file name in `<repo>/.ji`.
+const FILE_NAME: &str = "action-history.json";
 
 /// Maximum persisted action records. Oldest entries are dropped when full.
 const MAX_RECORDS: usize = 50;
@@ -23,7 +28,7 @@ pub struct ActionRecord {
 /// On-disk representation of one record.
 ///
 /// A DTO, not the runtime type: ids stay `String` on the wire and are
-/// validated once, at the load boundary, in [`load_file_best_effort`].
+/// validated once, at the load boundary, in [`decode_best_effort`].
 /// Deriving `Deserialize` on [`OpHeadId`] would give serde a second
 /// construction path for a type meant to have only one constructor.
 #[derive(Serialize, Deserialize)]
@@ -63,11 +68,6 @@ impl ActionHistory {
         Self::default()
     }
 
-    /// `<repo>/.ji/action-history.json`.
-    fn path_in(root: &Path) -> PathBuf {
-        root.join(".ji").join("action-history.json")
-    }
-
     /// Load this repository's undo/redo stack.
     ///
     /// Identity and parsing fail differently. "Am I reading the right
@@ -76,22 +76,26 @@ impl ActionHistory {
     /// of work that is not the user's. "Is this JSON parseable?" stays soft: a
     /// corrupt or absent file yields an empty stack, because refusing to start
     /// the TUI over an unreadable convenience file is worse than losing the
-    /// undo history.
+    /// undo history. A `.ji` or a history file that [`StateDir`] refuses is
+    /// unreadable too.
     pub fn load(ctx: &RepoContext) -> Result<Self> {
-        ctx.ensure_current()?;
-        Ok(load_file_best_effort(&Self::path_in(ctx.root())))
+        let target = JiDir::Repo(ctx);
+        let data = StateDir::open_existing(&target).and_then(|dir| match dir {
+            Some(dir) => dir.read(OsStr::new(FILE_NAME)),
+            None => Ok(None),
+        });
+        match data {
+            Ok(Some(data)) => Ok(decode_best_effort(&data)),
+            Err(e) if is_identity_refusal(&e) => Err(e),
+            Ok(None) | Err(_) => Ok(Self::new()),
+        }
     }
 
-    /// Persist atomically via a temp-file rename, re-proving before both
-    /// writes.
+    /// Persist atomically, through [`StateDir::replace`].
     ///
-    /// The rename is the commit point and a second filesystem operation: a
-    /// directory replaced between the temp write and the rename would receive
-    /// the rename, so one check does not cover both. The identity is re-proved
-    /// here rather than carried from load time, since a TUI session can run
-    /// for any length of time.
+    /// The directory is opened and proved here rather than carried from load
+    /// time, since a TUI session can run for any length of time.
     pub fn save(&self, ctx: &RepoContext) -> Result<()> {
-        let path = Self::path_in(ctx.root());
         let persisted = PersistedHistory {
             cursor: self.cursor,
             last_op_head: self.last_op_head.as_ref().map(ToString::to_string),
@@ -107,12 +111,8 @@ impl ActionHistory {
         };
         let json =
             serde_json::to_string_pretty(&persisted).context("failed to serialize history")?;
-        let tmp = path.with_extension("tmp");
-        ctx.ensure_current()?;
-        std::fs::write(&tmp, json).context("failed to write history temp file")?;
-        ctx.ensure_current()?;
-        std::fs::rename(&tmp, &path).context("failed to rename history temp file")?;
-        Ok(())
+        let target = JiDir::Repo(ctx);
+        StateDir::open(&target)?.replace(OsStr::new(FILE_NAME), json.as_bytes())
     }
 
     /// Record a completed action. Truncates any redo-able entries.
@@ -158,6 +158,15 @@ impl ActionHistory {
         Some((&r.pre_op_id, &r.label))
     }
 
+    /// After an undo the repository has a new head, but its contents came
+    /// from the next record's starting point. Undoing the previous action
+    /// crosses any gap between the two original records.
+    pub(crate) fn undo_gap(&self) -> Option<(&OpHeadId, &OpHeadId)> {
+        let start = &self.applied_records().last()?.post_op_id;
+        let end = &self.records.get(self.cursor)?.pre_op_id;
+        (start != end).then_some((start, end))
+    }
+
     /// What a redo *would* restore. See [`Self::peek_undo`].
     pub fn peek_redo(&self) -> Option<(&OpHeadId, &str)> {
         let r = self.records.get(self.cursor)?;
@@ -200,11 +209,8 @@ impl ActionHistory {
 /// record that does not parse invalidates the whole history rather than being
 /// dropped: the stack is an ordered sequence of operations, so removing one
 /// from the middle would offer an undo that skips a step.
-fn load_file_best_effort(path: &Path) -> ActionHistory {
-    let Ok(data) = std::fs::read_to_string(path) else {
-        return ActionHistory::new();
-    };
-    let Ok(persisted) = serde_json::from_str::<PersistedHistory>(&data) else {
+fn decode_best_effort(data: &[u8]) -> ActionHistory {
+    let Ok(persisted) = serde_json::from_slice::<PersistedHistory>(data) else {
         return ActionHistory::new();
     };
     let records: Result<Vec<ActionRecord>> = persisted
@@ -272,6 +278,50 @@ mod tests {
         assert!(ActionHistory::new().save(&ctx).is_err());
     }
 
+    #[test]
+    fn saving_history_after_ji_dir_becomes_a_symlink_fails_and_writes_nothing_outside() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (repo_root, linked) = crate::workspace_link::test_support::repo_tree(tmp.path(), 1);
+        let ctx =
+            crate::workspace_link::RepoContext::anchor_between(&linked[0], &repo_root).unwrap();
+        let ji = repo_root.join(".ji");
+        std::fs::create_dir(&ji).unwrap();
+        let mut history = ActionHistory::new();
+        history.record("sync".to_string(), op_id('a'), op_id('b'));
+        // Happy path first, so the refusal below comes from the link alone.
+        history.save(&ctx).unwrap();
+        assert!(ActionHistory::load(&ctx).unwrap().can_undo());
+
+        let outside = tmp.path().join("outside");
+        std::fs::rename(&ji, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &ji).unwrap();
+        let saved = std::fs::read_to_string(outside.join(FILE_NAME)).unwrap();
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&outside)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names();
+
+        history.record("close".to_string(), op_id('b'), op_id('c'));
+        let result = history.save(&ctx);
+        assert_eq!(
+            std::fs::read_to_string(outside.join(FILE_NAME)).unwrap(),
+            saved,
+            "the save reached the link's target"
+        );
+        assert_eq!(names(), before);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(
+            !ActionHistory::load(&ctx).unwrap().can_undo(),
+            "a history behind a link is not this repository's"
+        );
+    }
+
     fn op_id(fill: char) -> OpHeadId {
         OpHeadId::parse(&std::iter::repeat_n(fill, 128).collect::<String>()).unwrap()
     }
@@ -286,14 +336,14 @@ mod tests {
         // Not pinned here: `#[serde(default)]` on `last_op_head` (serde_json
         // already reads a missing `Option<T>` as `None`), and a file with
         // records but no `last_op_head`, which the consistency check in
-        // `load_file_best_effort` loads as empty; see
+        // `decode_best_effort` loads as empty; see
         // `inconsistent_persisted_state_loads_as_an_empty_stack`.
         let tmp = tempfile::TempDir::new().unwrap();
         let (repo_root, linked) = crate::workspace_link::test_support::repo_tree(tmp.path(), 1);
         let ctx =
             crate::workspace_link::RepoContext::anchor_between(&linked[0], &repo_root).unwrap();
         std::fs::create_dir_all(repo_root.join(".ji")).unwrap();
-        let path = ActionHistory::path_in(&repo_root);
+        let path = repo_root.join(".ji").join(FILE_NAME);
         let (a, b) = (op_id('a').to_string(), op_id('b').to_string());
 
         let legacy = format!(
@@ -352,7 +402,7 @@ mod tests {
         let ctx =
             crate::workspace_link::RepoContext::anchor_between(&linked[0], &repo_root).unwrap();
         std::fs::create_dir_all(repo_root.join(".ji")).unwrap();
-        let path = ActionHistory::path_in(&repo_root);
+        let path = repo_root.join(".ji").join(FILE_NAME);
 
         let mut history = ActionHistory::new();
         history.record("sync feat → default".to_string(), op_id('a'), op_id('b'));
@@ -389,7 +439,7 @@ mod tests {
         let ctx =
             crate::workspace_link::RepoContext::anchor_between(&linked[0], &repo_root).unwrap();
         std::fs::create_dir_all(repo_root.join(".ji")).unwrap();
-        let path = ActionHistory::path_in(&repo_root);
+        let path = repo_root.join(".ji").join(FILE_NAME);
         let (a, b) = (op_id('a').to_string(), op_id('b').to_string());
         let record = format!(r#"{{"label": "l", "pre_op_id": "{a}", "post_op_id": "{b}"}}"#);
 
@@ -440,10 +490,9 @@ mod tests {
     fn a_malformed_history_file_still_yields_an_empty_stack() {
         // A parse failure stays soft (see `ActionHistory::load`): a corrupt
         // file must not stop the TUI from starting.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = tmp.path().join("action-history.json");
-        std::fs::write(&path, b"{ not json at all").unwrap();
-        let history = load_file_best_effort(&path);
-        assert!(!history.can_undo() && !history.can_redo());
+        for data in [&b"{ not json at all"[..], b"", b"\xff\xfe"] {
+            let history = decode_best_effort(data);
+            assert!(!history.can_undo() && !history.can_redo());
+        }
     }
 }

@@ -18,9 +18,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use super::removal::remove_workspace_files;
 use crate::operations::SourceProgress;
 use crate::workspace_link::{
-    AssessedWorkspace, DirRecheck, GuardedRemoval, RepoContext, RetainedDir, remove_retained_dir,
+    AssessedWorkspace, DirRecheck, GuardedRemoval, RepoContext, RetainedDir,
 };
 use crate::{jj_utils, jujutsu};
 
@@ -71,7 +72,7 @@ pub struct CreationTransaction {
     /// name. A successful add alone does not prove it.
     pub registration: RegistrationEvidence,
     /// The bookmark ji created, if it got that far.
-    pub bookmark_created: Option<String>,
+    pub bookmark_created: Option<CreatedBookmark>,
     pub source_progress: SourceProgress,
     /// Whether a failed `[pre-start]` hook left output worth keeping. Set only
     /// on that path; every other trigger leaves it at `NoneToKeep`.
@@ -126,7 +127,25 @@ pub enum RegistrationEvidence {
     Sealed(RegistrationFingerprint),
 }
 
+/// The bookmark and the change ji created it for. A later failure can
+/// invalidate ownership of the registration without changing that target.
+#[derive(Debug, Clone)]
+pub struct CreatedBookmark {
+    name: String,
+    change_id: Option<String>,
+}
+
 impl RegistrationEvidence {
+    pub fn bookmark(&self, name: &str) -> CreatedBookmark {
+        CreatedBookmark {
+            name: name.to_string(),
+            change_id: match self {
+                Self::Proven(fp) | Self::Sealed(fp) => Some(fp.change_id.clone()),
+                Self::Uncaptured | Self::Unknown(_) => None,
+            },
+        }
+    }
+
     /// Capture the registration facts. Any failure to read them is `Unknown`,
     /// not an absence of evidence: ji looked and could not tell.
     pub fn capture(ctx: &RepoContext, name: &str, root: &RetainedDir) -> Self {
@@ -212,8 +231,7 @@ pub fn verify_registration(
     let fingerprint = match evidence {
         RegistrationEvidence::Uncaptured => return RegistrationVerdict::Uncaptured,
         RegistrationEvidence::Unknown(why) => return RegistrationVerdict::Unknown(why.clone()),
-        // Unsealed here means the unwind was entered without passing the hook
-        // boundary, which `run_unwind` handles by sealing on entry.
+        // A failure before the first hook still has the unsealed evidence.
         RegistrationEvidence::Proven(fingerprint) | RegistrationEvidence::Sealed(fingerprint) => {
             fingerprint
         }
@@ -222,7 +240,12 @@ pub fn verify_registration(
         Ok(head) if head == fingerprint.op_head => {}
         Ok(_) => {
             return RegistrationVerdict::Unknown(
-                "the repository moved after ji stopped controlling it".to_string(),
+                if matches!(evidence, RegistrationEvidence::Sealed(_)) {
+                    "the repository changed after the hooks started"
+                } else {
+                    "the repository moved after ji stopped controlling it"
+                }
+                .to_string(),
             );
         }
         Err(e) => return RegistrationVerdict::Unknown(format!("{e:#}")),
@@ -326,6 +349,8 @@ pub enum ForgetOutcome {
     /// Nothing was registered under the attempted name.
     NothingToForget,
     Failed,
+    /// Still registered at the destination, but ownership is unproved.
+    Retained,
     /// Not attempted, because the registry could not be read.
     NotAttempted,
 }
@@ -406,30 +431,28 @@ pub fn destination_decision(
             "the destination already existed before ji ran, so ji did not create it".to_string(),
         );
     }
-    match hook_output {
-        HookOutput::NoneToKeep | HookOutput::Unchanged => {}
-        HookOutput::Changed => {
-            return DestinationDecision::Retain(
-                "a pre-start hook changed it before failing, so its output is kept".to_string(),
-            );
+    match (forget, hook_output) {
+        (ForgetOutcome::Retained, _) => {
+            DestinationDecision::Retain("the workspace is still registered".to_string())
         }
-        HookOutput::Unknown(why) => {
-            return DestinationDecision::Retain(format!(
-                "a pre-start hook failed and ji could not tell whether it left anything behind: \
-                 {why}"
-            ));
-        }
-    }
-    match forget {
-        ForgetOutcome::Succeeded | ForgetOutcome::NothingToForget if !workspace_added => {
+        (_, HookOutput::Changed) => DestinationDecision::Retain(
+            "a pre-start hook changed it before failing, so its output is kept".to_string(),
+        ),
+        (_, HookOutput::Unknown(why)) => DestinationDecision::Retain(format!(
+            "a pre-start hook failed and ji could not tell whether it left anything behind: \
+             {why}"
+        )),
+        (ForgetOutcome::Succeeded | ForgetOutcome::NothingToForget, _) if !workspace_added => {
             DestinationDecision::RemoveEmpty
         }
-        ForgetOutcome::Succeeded | ForgetOutcome::NothingToForget => DestinationDecision::Remove,
-        ForgetOutcome::Failed => DestinationDecision::Retain(
+        (ForgetOutcome::Succeeded | ForgetOutcome::NothingToForget, _) => {
+            DestinationDecision::Remove
+        }
+        (ForgetOutcome::Failed, _) => DestinationDecision::Retain(
             "the workspace is still registered — removing its directory would orphan it"
                 .to_string(),
         ),
-        ForgetOutcome::NotAttempted => DestinationDecision::Retain(
+        (ForgetOutcome::NotAttempted, _) => DestinationDecision::Retain(
             "the workspace registry could not be read, so the registration is unknown".to_string(),
         ),
     }
@@ -703,7 +726,7 @@ pub enum SourceDecision {
     Untouched,
     Restore {
         restore_commit: String,
-        step_change: String,
+        step: jujutsu::WorkspaceHeadRecord,
     },
     /// The source moved but cannot be identified; retain and report.
     RetainUnidentified,
@@ -717,15 +740,13 @@ pub enum SourceDecision {
 pub fn source_decision(progress: &SourceProgress) -> SourceDecision {
     match progress {
         SourceProgress::NotProgressed => SourceDecision::Untouched,
-        SourceProgress::Progressed {
-            step_change: None, ..
-        } => SourceDecision::RetainUnidentified,
+        SourceProgress::Progressed { step: None, .. } => SourceDecision::RetainUnidentified,
         SourceProgress::Progressed {
             restore_commit,
-            step_change: Some(step_change),
+            step: Some(step),
         } => SourceDecision::Restore {
             restore_commit: restore_commit.clone(),
-            step_change: step_change.clone(),
+            step: step.clone(),
         },
     }
 }
@@ -939,6 +960,51 @@ impl std::error::Error for CreateFailureReport {}
 // Execution
 // ---------------------------------------------------------------------------
 
+/// Reacquiring the lock failed after a hook. No observation can authorize
+/// cleanup without it. Report what ji left alone from the transaction itself.
+pub(super) fn retained_after_lock_failure(
+    txn: &CreationTransaction,
+    trigger: anyhow::Error,
+    why: anyhow::Error,
+    warnings: Vec<String>,
+    earlier_errors: &[super::types::PostOperationError],
+) -> anyhow::Error {
+    use crate::approvals::{render_line, render_path};
+    use std::fmt::Write as _;
+
+    let mut failures: Vec<_> = earlier_errors
+        .iter()
+        .map(super::types::PostOperationError::display_block)
+        .collect();
+    let mut residue = format!(
+        "could not undo the creation: {why:#}. ji left the registration of workspace '{}' and its directory {} untouched.",
+        render_line(&txn.attempted_name),
+        render_path(&txn.ws_path)
+    );
+    if let Some(bookmark) = &txn.bookmark_created {
+        let _ = write!(
+            residue,
+            " It kept bookmark '{}'.",
+            render_line(&bookmark.name)
+        );
+    }
+    if let SourceProgress::Progressed {
+        restore_commit,
+        step,
+    } = &txn.source_progress
+    {
+        let _ = write!(
+            residue,
+            " It left the source {} stepped forward from {restore_commit} to {}.",
+            render_path(txn.source_ws.root()),
+            step.as_ref()
+                .map_or("an unidentified revision", |s| &s.change_id)
+        );
+    }
+    failures.push(residue);
+    CreateFailureReport::new(trigger, UnwindReport::default(), warnings, failures).into()
+}
+
 /// Undo what creation managed to do, in reverse order, best-effort.
 ///
 /// Every step is attempted independently of the ones before it except where the
@@ -948,11 +1014,8 @@ impl std::error::Error for CreateFailureReport {}
 pub fn run_unwind(ctx: &RepoContext, txn: &CreationTransaction) -> UnwindReport {
     let mut report = UnwindReport::default();
 
-    // Sealed at entry without rereading state: a pre-hook failure never passed
-    // the hook boundary, so its `Proven` evidence is still what ji last
-    // controlled. `Unknown` stays absorbing and `Uncaptured` stays ineligible.
-    let evidence = txn.registration.clone().sealed();
-
+    // The transaction freezes the evidence at the first hook or, if creation
+    // failed earlier, at this point. No later observation can refresh it.
     // Registration first: deleting the bookmark moves the op head, which would
     // invalidate the checkpoint the registration step compares against.
     // Refreshing the fingerprint afterwards is no substitute, because post-hook
@@ -963,9 +1026,9 @@ pub fn run_unwind(ctx: &RepoContext, txn: &CreationTransaction) -> UnwindReport 
     // the recorded root is reachable
     // (jj 0.48.0, `cli/src/commands/workspace/forget.rs:79-122`)
     // (jj 0.48.0, `lib/src/git.rs:2060-2080`).
-    let forget = unwind_registration(ctx, txn, &evidence, &mut report);
+    let forget = unwind_registration(ctx, txn, &mut report);
     unwind_bookmark(ctx, txn, &mut report);
-    unwind_destination(txn, forget, &mut report);
+    unwind_destination(ctx, txn, forget, &mut report);
     unwind_source(ctx, txn, &mut report);
     unwind_created_parents(txn, &mut report);
 
@@ -1002,13 +1065,44 @@ fn unwind_created_parents(txn: &CreationTransaction, report: &mut UnwindReport) 
 /// Delete the bookmark ji created, after the registration check and forget so
 /// this mutation cannot invalidate the registration fingerprint's op head.
 fn unwind_bookmark(ctx: &RepoContext, txn: &CreationTransaction, report: &mut UnwindReport) {
-    let Some(bookmark) = &txn.bookmark_created else {
+    let Some(CreatedBookmark {
+        name: bookmark,
+        change_id,
+    }) = &txn.bookmark_created
+    else {
         report.push(
             "bookmark",
             StepOutcome::Skipped("ji created none".to_string()),
         );
         return;
     };
+    // A hook can run long enough for someone to move this bookmark.
+    match jujutsu::bookmark_target(ctx, bookmark) {
+        Ok(Some(actual)) if Some(&actual) == change_id.as_ref() => {}
+        Ok(None) => {
+            report.push(
+                "bookmark",
+                StepOutcome::Skipped(format!("'{bookmark}' is already gone")),
+            );
+            return;
+        }
+        Ok(Some(_)) => {
+            report.push(
+                "bookmark",
+                StepOutcome::Skipped(format!(
+                    "kept '{bookmark}': it could not be confirmed on the new workspace's revision"
+                )),
+            );
+            return;
+        }
+        Err(e) => {
+            report.push(
+                "bookmark",
+                StepOutcome::Failed(format!("kept '{bookmark}': {e:#}")),
+            );
+            return;
+        }
+    }
     match jujutsu::bookmark_delete(ctx, bookmark) {
         Ok(()) => report.push(
             "bookmark",
@@ -1027,10 +1121,9 @@ fn unwind_bookmark(ctx: &RepoContext, txn: &CreationTransaction, report: &mut Un
 fn unwind_registration(
     ctx: &RepoContext,
     txn: &CreationTransaction,
-    evidence: &RegistrationEvidence,
     report: &mut UnwindReport,
 ) -> ForgetOutcome {
-    let verdict = verify_registration(ctx, evidence);
+    let verdict = verify_registration(ctx, &txn.registration);
     let mut read_error = match &verdict {
         RegistrationVerdict::Unknown(why) => Some(why.clone()),
         _ => None,
@@ -1054,7 +1147,13 @@ fn unwind_registration(
         }
     };
 
-    match forget_decision(&verdict, registry) {
+    // Even a refusal before add can leave an empty directory to remove.
+    let decision = if !txn.workspace_added && registry == RegistryFinding::Absent {
+        ForgetDecision::NothingToForget
+    } else {
+        forget_decision(&verdict, registry)
+    };
+    match decision {
         ForgetDecision::Forget => {
             match jujutsu::workspace_forget_without_snapshot(ctx, &txn.attempted_name) {
                 Ok(warnings) => {
@@ -1091,6 +1190,18 @@ fn unwind_registration(
                 StepOutcome::Skipped(format!("'{}' was never registered", txn.attempted_name)),
             );
             ForgetOutcome::NothingToForget
+        }
+        ForgetDecision::RetainUnknown if registry == RegistryFinding::Registered => {
+            let reason = read_error.unwrap_or_else(|| "it could not prove ownership".into());
+            report.push(
+                "registration",
+                StepOutcome::Failed(format!(
+                    "workspace '{}' is still registered at {} — ji left it because {reason}",
+                    crate::approvals::render_line(&txn.attempted_name),
+                    crate::approvals::render_path(&txn.ws_path)
+                )),
+            );
+            ForgetOutcome::Retained
         }
         ForgetDecision::RetainUnknown => {
             let uncaptured = if matches!(verdict, RegistrationVerdict::Uncaptured) {
@@ -1164,7 +1275,12 @@ fn registered_at_destination(
 
 /// Remove the destination directory when ji created it and nothing is
 /// registered against it any more. Templates written into it go with it.
-fn unwind_destination(txn: &CreationTransaction, forget: ForgetOutcome, report: &mut UnwindReport) {
+fn unwind_destination(
+    ctx: &RepoContext,
+    txn: &CreationTransaction,
+    forget: ForgetOutcome,
+    report: &mut UnwindReport,
+) {
     let finding = destination_finding(txn.destination.as_ref());
     let shown = txn.ws_path.display();
     match destination_decision(
@@ -1206,7 +1322,7 @@ fn unwind_destination(txn: &CreationTransaction, forget: ForgetOutcome, report: 
                 .destination
                 .as_ref()
                 .expect("a `Remove` decision requires a retained destination");
-            match remove_retained_dir(retained) {
+            match remove_workspace_files(ctx, retained) {
                 GuardedRemoval::Removed => {
                     report.push("destination", StepOutcome::Done(format!("removed {shown}")));
                 }
@@ -1241,7 +1357,7 @@ fn destination_finding(retained: Option<&RetainedDir>) -> DestinationFinding {
 /// prove ownership, repair staleness, re-prove ownership, move `@`, and only
 /// then consider abandoning the step.
 fn unwind_source(ctx: &RepoContext, txn: &CreationTransaction, report: &mut UnwindReport) {
-    let (restore_commit, step_change) = match source_decision(&txn.source_progress) {
+    let (restore_commit, step) = match source_decision(&txn.source_progress) {
         SourceDecision::Untouched => {
             report.push(
                 "source",
@@ -1262,44 +1378,61 @@ fn unwind_source(ctx: &RepoContext, txn: &CreationTransaction, report: &mut Unwi
         }
         SourceDecision::Restore {
             restore_commit,
-            step_change,
-        } => (restore_commit, step_change),
+            step,
+        } => (restore_commit, step),
     };
 
     // Ownership before mutation. `update_workspace_stale` rewrites files and
     // can create a recovery commit, so it must not run against a workspace the
     // user has since moved elsewhere.
-    if let Err(e) = verify_source_ownership(ctx, txn, &step_change) {
-        report.push("source", StepOutcome::Failed(format!("{e:#}")));
-        return;
-    }
+    let failure = |e: anyhow::Error| {
+        StepOutcome::Failed(format!(
+            "ji could not restore {}: {e:#}",
+            txn.source_ws.root().display()
+        ))
+    };
+    let name = match verify_source_ownership(ctx, txn, &step).and_then(|name| {
+        anyhow::ensure!(
+            jujutsu::workspace_head_commit_id(ctx, &txn.source_ws)? == step.commit_id,
+            "the step revision {} changed, so ji left it alone and kept the source in place",
+            step.change_id
+        );
+        Ok(name)
+    }) {
+        Ok(name) => name,
+        Err(e) => {
+            report.push("source", failure(e));
+            return;
+        }
+    };
     if let Err(e) = jujutsu::update_workspace_stale(ctx, &txn.source_ws) {
         report.push(
             "source",
-            StepOutcome::Failed(format!(
-                "{} is still on the new revision: resolving its staleness failed: {e:#}",
-                txn.source_ws.root().display()
-            )),
+            failure(e.context("resolving its staleness failed")),
         );
         return;
     }
     // The stale repair is itself a working-copy mutation, so ownership is
     // re-proved rather than assumed to have survived it.
-    if let Err(e) = verify_source_ownership(ctx, txn, &step_change) {
-        report.push("source", StepOutcome::Failed(format!("{e:#}")));
-        return;
-    }
-    if let Err(e) = crate::mutation_rev::refuse_id_shaped_refs(ctx)
-        .and_then(|()| MutationRev::commit(&restore_commit))
-        .and_then(|rev| jj_utils::edit_workspace_head(ctx, &txn.source_ws, &rev))
-    {
-        report.push(
-            "source",
-            StepOutcome::Failed(format!(
-                "{} is still on the new revision: {e:#}",
-                txn.source_ws.root().display()
-            )),
-        );
+    let before_edit = || {
+        verify_source_ownership(ctx, txn, &step)?;
+        crate::mutation_rev::refuse_id_shaped_refs(ctx)
+    };
+    if let Err(e) = MutationRev::commit(&restore_commit).and_then(|rev| {
+        jj_utils::edit_workspace_head(
+            ctx,
+            &txn.source_ws,
+            &rev,
+            (&name, &step.commit_id),
+            before_edit,
+        )
+    }) {
+        let e = if e.is::<jujutsu::ChangedHead>() {
+            e.context("the step revision changed, so ji left it alone")
+        } else {
+            e
+        };
+        report.push("source", failure(e));
         return;
     }
     report.push(
@@ -1310,11 +1443,16 @@ fn unwind_source(ctx: &RepoContext, txn: &CreationTransaction, report: &mut Unwi
         )),
     );
 
-    unwind_step_revision(ctx, &step_change, report);
+    unwind_step_revision(ctx, &step, report);
 }
 
 /// Abandon the step ji created, if it is still exactly what ji created.
-fn unwind_step_revision(ctx: &RepoContext, step_change: &str, report: &mut UnwindReport) {
+fn unwind_step_revision(
+    ctx: &RepoContext,
+    step: &jujutsu::WorkspaceHeadRecord,
+    report: &mut UnwindReport,
+) {
+    let step_change = step.change_id.as_str();
     let facts = match jujutsu::revision_facts(ctx, step_change) {
         Ok(facts) => facts,
         Err(e) => {
@@ -1337,15 +1475,20 @@ fn unwind_step_revision(ctx: &RepoContext, step_change: &str, report: &mut Unwin
         ),
         AbandonDecision::Abandon => match crate::mutation_rev::refuse_id_shaped_refs(ctx)
             .and_then(|()| MutationRev::change(step_change))
-            .and_then(|rev| jujutsu::abandon_revisions(ctx, &[rev]))
+            .and_then(|rev| jujutsu::abandon_revisions(ctx, &[rev], Some(&step.commit_id)))
+            .and_then(|()| jj_utils::filter_existing_revisions(ctx, &[step_change]))
         {
-            Ok(()) => report.push(
+            Ok(remaining) if !remaining.is_empty() => report.push(
+                "step revision",
+                StepOutcome::Skipped(format!("{step_change} kept by jj")),
+            ),
+            Ok(_) => report.push(
                 "step revision",
                 StepOutcome::Done(format!("abandoned {step_change}")),
             ),
             Err(e) => report.push(
                 "step revision",
-                StepOutcome::Failed(format!("{step_change} remains: {e:#}")),
+                StepOutcome::Failed(format!("could not confirm removal of {step_change}: {e:#}")),
             ),
         },
     }
@@ -1353,30 +1496,24 @@ fn unwind_step_revision(ctx: &RepoContext, step_change: &str, report: &mut Unwin
 
 /// Prove the source workspace is still where ji left it.
 ///
-/// Three checks, each necessary. The change ID alone would authorize a live
-/// mutation against a workspace re-registered at another path; the
-/// registration alone, against a workspace the user has since moved on from;
-/// and both together, against a different directory swapped in at the same
-/// pathname, which only the retained identity detects. Identity rather than
-/// canonical paths, since two spellings of one APFS object compare unequal.
+/// The registration and retained directory identity exclude a different
+/// workspace at the same path. Two spellings of one APFS object can compare
+/// unequal. The change id catches a user moving on to a new revision, and
+/// the commit id catches edits or a rebase of the same change.
 fn verify_source_ownership(
     ctx: &RepoContext,
     txn: &CreationTransaction,
-    step_change: &str,
-) -> Result<()> {
+    step: &jujutsu::WorkspaceHeadRecord,
+) -> Result<String> {
     let Some(retained) = &txn.source else {
         anyhow::bail!(
-            "{} is still on the new revision: ji never established which directory it was, so it \
-             will not run a mutation there",
-            txn.source_ws.root().display()
+            "ji never established which directory it was, so it will not run a mutation there"
         );
     };
     match retained.recheck()? {
         DirRecheck::Same => {}
         other => anyhow::bail!(
-            "{} is still on the new revision: the directory there is no longer the source this \
-             creation started from ({other:?})",
-            txn.source_ws.root().display()
+            "the directory there is no longer the source this creation started from ({other:?})"
         ),
     }
     let entries = jujutsu::list_workspace_entries(ctx)
@@ -1394,18 +1531,14 @@ fn verify_source_ownership(
         }
     }
     let Some(entry) = found else {
-        anyhow::bail!(
-            "{} is still on the new revision: it is no longer a registered workspace",
-            txn.source_ws.root().display()
-        );
+        anyhow::bail!("it is no longer a registered workspace");
     };
     anyhow::ensure!(
-        entry.change_id == step_change,
-        "{} is still on the new revision: it has moved on to {} since, so ji left it alone",
-        txn.source_ws.root().display(),
+        entry.change_id == step.change_id,
+        "it has moved on to {} since, so ji left it alone",
         entry.change_id
     );
-    Ok(())
+    Ok(entry.name.clone())
 }
 
 #[cfg(test)]
@@ -1620,6 +1753,60 @@ mod tests {
     }
 
     #[test]
+    fn unwinding_the_destination_keeps_a_workspace_inside_it() {
+        let env = ji_test_support::TestEnv::new();
+        let root = env.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        env.jj(&root, &["git", "init", "--no-colocate"]);
+        let dest = env.path().join("feat");
+        let kid = dest.join("kid");
+        for path in [&dest, &kid] {
+            let add = [
+                "workspace",
+                "add",
+                "--revision",
+                "@-",
+                path.to_str().unwrap(),
+            ];
+            env.jj(&root, &add);
+        }
+        env.jj(&root, &["workspace", "forget", "feat"]);
+        let jj_env = jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf());
+        let ctx = RepoContext::anchor_between_with_env(&root, &root, jj_env).unwrap();
+        let txn = CreationTransaction {
+            ws_path: dest.clone(),
+            source_ws: jujutsu::assess_default_workspace(&ctx).unwrap(),
+            attempted_name: "feat".to_string(),
+            destination_created: true,
+            created_parents: Vec::new(),
+            destination: RetainedDir::capture(&dest).ok(),
+            source: None,
+            workspace_added: true,
+            registration: RegistrationEvidence::Uncaptured,
+            bookmark_created: None,
+            source_progress: SourceProgress::NotProgressed,
+            hook_output: HookOutput::NoneToKeep,
+        };
+
+        let mut report = UnwindReport::default();
+        unwind_destination(&ctx, &txn, ForgetOutcome::Succeeded, &mut report);
+
+        assert!(kid.join(".jj").is_dir() && dest.join(".jj").is_dir());
+        let [step] = report.steps.as_slice() else {
+            panic!("one step: {report}");
+        };
+        assert_eq!(step.name, "destination");
+        let StepOutcome::Failed(why) = &step.outcome else {
+            panic!("the leftover directory is a failure: {report}");
+        };
+        assert!(
+            why.contains(&format!("{} remains", dest.display()))
+                && why.contains(&format!("kid at {}", kid.display())),
+            "{why}"
+        );
+    }
+
+    #[test]
     fn the_unwind_retains_a_same_root_forget_and_readd() {
         let env = ji_test_support::TestEnv::new();
         let root = env.path().join("repo");
@@ -1639,8 +1826,16 @@ mod tests {
         assert!(!dest.exists());
         std::fs::create_dir(&dest).unwrap();
         let leaf = RetainedDir::capture(&dest).unwrap();
-        let (source_progress, added) =
-            crate::operations::create_workspace(&ctx, &source_ws, "@", &leaf, "feat start", None);
+        let (source_progress, added) = crate::operations::create_workspace(
+            &ctx,
+            &source_ws,
+            &source_ws,
+            "@",
+            &leaf,
+            "feat start",
+            None,
+            None,
+        );
         added.expect("create the workspace through ji's creation path");
         let destination = ctx
             .assess_workspace("feat", jujutsu::WorkspaceRoot::Resolved(&dest))
@@ -1658,13 +1853,13 @@ mod tests {
         };
         let SourceProgress::Progressed {
             restore_commit,
-            step_change: Some(step),
+            step: Some(step),
         } = &source_progress
         else {
             panic!("setup must step the source forward: {source_progress:?}");
         };
         let restore_commit = restore_commit.clone();
-        let step = step.clone();
+        let step = step.change_id.clone();
         let baseline = fingerprint_destination(&ctx, &destination);
 
         // An external hook empties the destination, including .jj, but never
@@ -1731,8 +1926,8 @@ mod tests {
             destination: Some(retained),
             source: Some(source),
             workspace_added: true,
+            bookmark_created: Some(registration.bookmark("feat")),
             registration,
-            bookmark_created: Some("feat".to_string()),
             source_progress,
             hook_output,
         };
@@ -1757,7 +1952,7 @@ mod tests {
         assert_eq!(registration_step.name, "registration");
         assert!(
             matches!(&registration_step.outcome, StepOutcome::Failed(why)
-                if why.starts_with("could not tell whether workspace 'feat' is registered:")),
+                if why.starts_with("workspace 'feat' is still registered at ")),
             "RetainUnknown must be reported, not a successful forget:\n{report}"
         );
         assert!(
@@ -1895,7 +2090,11 @@ mod tests {
     fn an_owned_destination_stays_while_a_registration_might_survive() {
         // Removing it would orphan a registered workspace, or act on an
         // unknown registry.
-        for forget in [ForgetOutcome::Failed, ForgetOutcome::NotAttempted] {
+        for forget in [
+            ForgetOutcome::Failed,
+            ForgetOutcome::Retained,
+            ForgetOutcome::NotAttempted,
+        ] {
             assert!(
                 matches!(
                     destination_decision(
@@ -2167,7 +2366,7 @@ mod tests {
         assert_eq!(
             source_decision(&SourceProgress::Progressed {
                 restore_commit: "c0ffee".to_string(),
-                step_change: None,
+                step: None,
             }),
             SourceDecision::RetainUnidentified
         );
@@ -2175,14 +2374,18 @@ mod tests {
 
     #[test]
     fn a_named_step_authorizes_the_restore() {
+        let step = jujutsu::WorkspaceHeadRecord {
+            change_id: "zzzz".into(),
+            commit_id: "feed".into(),
+        };
         assert_eq!(
             source_decision(&SourceProgress::Progressed {
                 restore_commit: "c0ffee".to_string(),
-                step_change: Some("zzzz".to_string()),
+                step: Some(step.clone()),
             }),
             SourceDecision::Restore {
                 restore_commit: "c0ffee".to_string(),
-                step_change: "zzzz".to_string(),
+                step,
             }
         );
     }

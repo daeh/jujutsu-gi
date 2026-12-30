@@ -254,7 +254,7 @@ tasks:
     desc: Supply-chain audit (cargo-deny)
     cmds:
       - cargo install --locked cargo-deny
-      - cargo deny check
+      - cargo deny --workspace --locked check
 
   machete:
     desc: Detect unused dependencies (cargo-machete)

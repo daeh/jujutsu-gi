@@ -658,9 +658,13 @@ if [ -e "$dir/response" ]; then
   case " $* " in
     *" $pat "*)
       skip=$(cat "$dir/response-skip")
+      left=$(cat "$dir/response-left")
       if [ "$skip" -gt 0 ]; then
         printf '%s' "$((skip - 1))" > "$dir/response-skip"
-      elif mv "$dir/response" "$dir/responded" 2>/dev/null; then
+      elif [ "$left" -gt 1 ] || mv "$dir/response" "$dir/responded" 2>/dev/null; then
+        if [ "$left" -gt 1 ]; then
+          printf '%s' "$((left - 1))" > "$dir/response-left"
+        fi
         cat "$dir/response-stdout"
         cat "$dir/response-stderr" >&2
         exit "$(cat "$dir/response-status")"
@@ -771,12 +775,31 @@ exec {real} "$@"
         stdout: &str,
         stderr: &str,
     ) {
+        self.respond_times(needle, skip, 1, status, stdout, stderr);
+    }
+
+    /// Return the same response for `count` consecutive matching calls after
+    /// `skip` matches. As with skipping, repeated matches must be sequential.
+    ///
+    /// # Panics
+    /// If `count` is zero, another response is armed, or its files cannot be written.
+    pub fn respond_times(
+        &self,
+        needle: &[&str],
+        skip: usize,
+        count: usize,
+        status: u8,
+        stdout: &str,
+        stderr: &str,
+    ) {
+        assert!(count > 0, "at least one response");
         assert!(
             !self.dir.join("response").exists(),
             "one response at a time"
         );
         for (name, value) in [
             ("response-skip", skip.to_string()),
+            ("response-left", count.to_string()),
             ("response-status", status.to_string()),
             ("response-stdout", stdout.to_string()),
             ("response-stderr", stderr.to_string()),

@@ -2,6 +2,8 @@ pub mod close;
 pub mod create;
 pub mod create_unwind;
 pub mod creation_target;
+pub mod removal;
+pub mod repo_lock;
 pub mod switch;
 pub mod sync;
 pub mod transfer;
@@ -47,6 +49,8 @@ pub fn detect_sync_mode(ctx: &RepoContext, src_name: &str, tgt_name: &str) -> Re
         tgt_effective_head: String::new(),
         src_actual_head: String::new(),
         tgt_actual_head: String::new(),
+        src_actual_commit: String::new(),
+        tgt_actual_commit: String::new(),
         src_trivial_id: None,
         tgt_trivial_id: None,
         src_trivial_ids: Vec::new(),
@@ -86,6 +90,8 @@ pub fn detect_sync_mode(ctx: &RepoContext, src_name: &str, tgt_name: &str) -> Re
         tgt_effective_head: tgt_info.effective_head,
         src_actual_head: src_info.actual_head,
         tgt_actual_head: tgt_info.actual_head,
+        src_actual_commit: src_info.actual_commit,
+        tgt_actual_commit: tgt_info.actual_commit,
         src_trivial_id: src_info.trivial_id,
         tgt_trivial_id: tgt_info.trivial_id,
         src_trivial_ids: src_info.trivial_ids,
@@ -128,6 +134,19 @@ pub fn anchor() -> Result<RepoContext> {
     // refuse before any read if those redefine a name ji relies on.
     crate::config_layers::refuse_shadowing_aliases(&ctx)?;
     Ok(ctx)
+}
+
+fn verify_workspace_name(ctx: &RepoContext, workspace: &AssessedWorkspace) -> Result<()> {
+    let path = render_path(workspace.root());
+    let on_disk = jujutsu::workspace_name_on_disk(ctx, workspace)
+        .with_context(|| format!("could not tell which workspace is at {path}"))?;
+    anyhow::ensure!(
+        on_disk == workspace.name(),
+        "refusing to use {path}: it is workspace {}, not {}. The directories may have been moved. Put them back and retry.",
+        render_line(&on_disk),
+        render_line(workspace.name()),
+    );
+    Ok(())
 }
 
 /// Snapshot the given required workspaces (involved-workspace freshness at the
@@ -188,6 +207,11 @@ pub fn snapshot_workspaces(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
+    // Two directories of this repository can have traded places. Prove
+    // every involved name before snapshotting either directory.
+    for workspace in &unique {
+        verify_workspace_name(ctx, workspace)?;
+    }
     let order = jujutsu::descendant_first_workspaces(ctx, &required_entries)
         .context("ordering workspaces for the entry snapshot")?;
     for i in order {
@@ -615,8 +639,8 @@ fn stable_detect_sync_mode(
 // Execution-time freshness + protection (all workspaces, fail-loud)
 // ---------------------------------------------------------------------------
 
-/// Op-log scan window for the post-phase snapshot-only gate. Generous: the
-/// phase itself creates up to one snapshot op per workspace before checking.
+/// Allow room for every workspace's snapshot and any separate Git exports
+/// before the protection phase rechecks the plan.
 const RECHECK_OP_SCAN_LIMIT: usize = 1000;
 
 /// Output of [`prepare_execution_freshness`].
@@ -691,7 +715,7 @@ pub fn involved_workspace<'a>(
 ///    captured (fail-loud) before the rewrite can rebase them; jj-stale
 ///    third-party workspaces are skipped (their edits belong to the
 ///    update-stale workflow); a failed required (involved) snapshot aborts;
-/// 5. recheck: op-head movement since `validated` must be snapshot-only,
+/// 5. recheck: only snapshots and Git exports may follow `validated`,
 ///    involved paths must still resolve, and (plan-consuming methods only)
 ///    a stable re-detection must be `plan_equivalent` to the validated plan.
 ///
@@ -808,31 +832,21 @@ pub fn prepare_execution_freshness(
     }
 }
 
-/// Steps 6-9 of the protection phase: partition, snapshot, recheck, capture.
-///
-/// Split out so a failure here still carries the advisories for workspaces
-/// already skipped, which is why `skipped` is borrowed rather than returned.
-#[allow(clippy::too_many_arguments)]
-fn protect_and_recheck(
+/// Before undo or redo, make edits visible in the operation log. No source
+/// or target is required, so a missing or stale workspace can be skipped.
+pub(crate) fn snapshot_for_history(ctx: &RepoContext) -> Result<()> {
+    let entries = jujutsu::list_workspace_entries(ctx)?;
+    snapshot_attached(ctx, entries, &mut Vec::new(), &[])?;
+    Ok(())
+}
+
+/// Steps 6-7 of protection, also used before a history restore.
+fn snapshot_attached(
     ctx: &RepoContext,
     entries: Vec<jujutsu::WorkspaceEntry>,
     skipped: &mut Vec<SkippedWorkspace>,
     involved_names: &[&str],
-    validated: &SyncModeInfo,
-    src_name: &str,
-    src_path: &Path,
-    tgt_name: &str,
-    tgt_path: &Path,
-    target_involved: bool,
-    plan_consuming: bool,
-    preserve_finder_xattrs: bool,
-    guard: Option<PlanGuard<'_>>,
-) -> Result<(
-    SyncModeInfo,
-    Vec<AssessedWorkspace>,
-    Vec<String>,
-    finder_xattrs::XattrGuard,
-)> {
+) -> Result<(Vec<AssessedWorkspace>, Vec<String>)> {
     let involved = |name: &str| involved_names.contains(&name);
 
     // 6. Partition: attached workspaces are protected, positively unattached
@@ -871,8 +885,13 @@ fn protect_and_recheck(
     // snapshot now fails and the operation aborts with repair guidance. A
     // retry alone cannot converge: the user must run `jj workspace update-stale`
     // in the stale workspace first.
-    let order = jujutsu::descendant_first_workspaces(ctx, &attached)
-        .context("ordering workspaces for the protection snapshot")?;
+    let order = if involved_names.is_empty() {
+        jujutsu::history_snapshot_order(ctx, &attached)
+            .context("ordering workspaces for undo or redo")?
+    } else {
+        jujutsu::descendant_first_workspaces(ctx, &attached)
+            .context("ordering workspaces for the protection snapshot")?
+    };
 
     let mut stale_skipped = Vec::new();
     // Third-party tier (optional): skip jj-stale, abort on any other failure.
@@ -916,6 +935,36 @@ fn protect_and_recheck(
             snapshot_required(ctx, workspace, " (repo changed?)")?;
         }
     }
+
+    Ok((assessed, stale_skipped))
+}
+
+/// Steps 6-9 of the protection phase: partition, snapshot, recheck, capture.
+///
+/// Split out so a failure here still carries the advisories for workspaces
+/// already skipped, which is why `skipped` is borrowed rather than returned.
+#[allow(clippy::too_many_arguments)]
+fn protect_and_recheck(
+    ctx: &RepoContext,
+    entries: Vec<jujutsu::WorkspaceEntry>,
+    skipped: &mut Vec<SkippedWorkspace>,
+    involved_names: &[&str],
+    validated: &SyncModeInfo,
+    src_name: &str,
+    src_path: &Path,
+    tgt_name: &str,
+    tgt_path: &Path,
+    target_involved: bool,
+    plan_consuming: bool,
+    preserve_finder_xattrs: bool,
+    guard: Option<PlanGuard<'_>>,
+) -> Result<(
+    SyncModeInfo,
+    Vec<AssessedWorkspace>,
+    Vec<String>,
+    finder_xattrs::XattrGuard,
+)> {
+    let (assessed, stale_skipped) = snapshot_attached(ctx, entries, skipped, involved_names)?;
 
     // 8. Recheck against the validated baseline.
     let info = recheck_execution_freshness(
@@ -986,7 +1035,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// Post-snapshot revalidation. Deliberately not `validate_head_info` (which
 /// bails on any op-head movement): the snapshot phase legitimately moves the
-/// op head, so this tolerates snapshot-only movement and re-proves the plan.
+/// op head, so this allows snapshots and Git exports and re-proves the plan.
 #[allow(clippy::too_many_arguments)]
 fn recheck_execution_freshness(
     ctx: &RepoContext,
@@ -1026,17 +1075,15 @@ fn recheck_execution_freshness(
         target_involved.then_some((tgt_name, tgt_path)),
     )?;
 
-    // Snapshot-only gate: any external (non-snapshot) operation since the
-    // validated baseline invalidates executable state beyond `SyncModeInfo`
-    // (revisions, bookmarks, target ids, paths).
-    if !jujutsu::only_snapshots_since(ctx, &validated.op_head, RECHECK_OP_SCAN_LIMIT)? {
+    // A snapshot can also export Git refs. Anything else, including a Git
+    // import, can invalidate state beyond `SyncModeInfo` (revisions, bookmarks,
+    // target ids, paths).
+    if !jujutsu::only_routine_ops_since(ctx, &validated.op_head, RECHECK_OP_SCAN_LIMIT)? {
         bail!("repo changed, please retry");
     }
 
-    // The protection snapshots have just moved the op head, and this gate
-    // exists to forgive that. A snapshot rewrites a commit one-to-one and
-    // preserves its change id, so a frozen plan should survive it untouched;
-    // anything else means something other than the snapshots ran.
+    // A snapshot preserves the change id and an export leaves local bookmarks
+    // alone. The frozen bookmark plan must still hold.
     if let Some(guard) = guard
         && let Some(reason) = guard.drift(ctx)
     {
@@ -1046,7 +1093,7 @@ fn recheck_execution_freshness(
     if !plan_consuming {
         // Disposal (Detach/Abandon): Error-mode infos make `plan_equivalent`
         // a discriminant-only comparison, not a plan proof. They rely on the
-        // snapshot-only gate above plus their own live source validation
+        // op-history gate above plus their own live source validation
         // (Abandon re-verifies the live revision set; Detach forgets the
         // live source).
         return Ok(validated.clone());
@@ -1181,7 +1228,7 @@ pub struct BookmarkMutation {
 /// How a workspace's derived singular bookmark name resolved at planning time.
 ///
 /// There is deliberately no `Conflicted` variant. A conflicted bookmark is a
-/// planning *error* ([`jujutsu::resolve_singular_bookmark`] clauses 2 and 5),
+/// planning *error* ([`jujutsu::resolve_singular_bookmark`] clause 2),
 /// so it cannot appear in a plan that exists; carrying a conflict marker would
 /// imply an executable state that cannot occur.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1246,7 +1293,7 @@ pub struct BookmarkPlanFingerprint {
 /// operation producer.
 ///
 /// Revision 2's remaining work grows this into the single operation producer,
-/// carrying the operands preview needs (the squash root, the cached effective
+/// carrying the operands preview needs (the squash destination, the cached effective
 /// merge parents, and both *actual* heads, which `MergeAbandonOld` executes
 /// against). Today it names the operation only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1276,9 +1323,21 @@ pub struct BookmarkPlan {
     /// decides which do nothing.
     pub mutations: Vec<BookmarkMutation>,
     pub fingerprint: BookmarkPlanFingerprint,
+    /// What a squash combines. `None` for every other operation. Execution
+    /// checks it against the live repository right before the squash.
+    pub squash: Option<jj_utils::SquashRange>,
+    /// Detach must verify the planned head even without a matching bookmark.
+    pub detach_head: Option<ChangeId>,
 }
 
 impl BookmarkPlan {
+    /// The planned [`SquashRange`](jj_utils::SquashRange) of a squash.
+    pub fn squash_range(&self) -> Result<&jj_utils::SquashRange> {
+        self.squash
+            .as_ref()
+            .context("a squash was planned without the commits it combines")
+    }
+
     /// The actual bookmark name a workspace's derived singular name resolved
     /// to, or `None` when the plan does not touch that workspace or the
     /// workspace has no singular bookmark.
@@ -1301,7 +1360,7 @@ impl BookmarkPlan {
 ///
 /// Genuinely fallible, not nominally: a jj, template or parse failure, a
 /// conflicted bookmark, an ambiguous sanitized alias, a forced squash with no
-/// unique chain, and a destination that does not name exactly one visible
+/// commits of its own, and a destination that does not name exactly one visible
 /// commit are all planning errors that block the operation. A caller must
 /// surface the error (in the TUI, by blocking confirmation) and never omit
 /// preview lines silently.
@@ -1317,8 +1376,24 @@ pub fn plan_bookmarks(
     workspace_path_template: &str,
     repo_name: &str,
 ) -> Result<BookmarkPlan> {
-    let (source_action, target_action) = plan_bookmark_actions(ctx, operation, info, source_name)?;
+    // A squash with nothing to squash is a planning error, raised here before
+    // anything mutates.
+    let squash = match operation {
+        ResolvedOperation::Concrete(Operation::Squash | Operation::SquashClose) => Some(
+            jj_utils::resolve_squash_range(ctx, source_name, &info.lca, &info.src_effective_head)?,
+        ),
+        _ => None,
+    };
+    let (source_action, target_action) =
+        plan_bookmark_actions(ctx, operation, info, source_name, squash.as_ref())?;
 
+    let detach_head = match (operation, &source_action) {
+        (
+            ResolvedOperation::Concrete(Operation::Detach),
+            Some(BookmarkAction::Set(BookmarkDestination::Existing(id))),
+        ) => Some(id.clone()),
+        _ => None,
+    };
     let mut identities = Vec::new();
     let mut mutations = Vec::new();
     for (ws_name, action) in [(source_name, source_action), (target_name, target_action)] {
@@ -1359,6 +1434,8 @@ pub fn plan_bookmarks(
             identities,
             destinations,
         },
+        squash,
+        detach_head,
     })
 }
 
@@ -1367,7 +1444,7 @@ pub fn plan_bookmarks(
 /// side's bookmark alone.
 ///
 /// `S`/`T` are the cached effective source/target heads, `R` the surviving
-/// squash root, `M` the merge this operation creates.
+/// squash destination, `M` the merge this operation creates.
 ///
 /// | Operation | Source | Target |
 /// | --- | --- | --- |
@@ -1395,6 +1472,7 @@ fn plan_bookmark_actions(
     operation: ResolvedOperation,
     info: &SyncModeInfo,
     source_name: &str,
+    squash: Option<&jj_utils::SquashRange>,
 ) -> Result<(Option<BookmarkAction>, Option<BookmarkAction>)> {
     const SRC_ROLE: &str = "the source workspace's effective head";
     const TGT_ROLE: &str = "the target workspace's effective head";
@@ -1428,23 +1506,19 @@ fn plan_bookmark_actions(
     Ok(match operation {
         Operation::FastForwardTarget => both(set(src_eff, SRC_ROLE)?),
         Operation::FastForwardSource => both(set(tgt_eff, TGT_ROLE)?),
-        Operation::Merge | Operation::MergeAbandonOld => both(merge()),
-        Operation::Squash => {
-            // The root is not a destination here (both sides land on the
-            // merge), but a squash with nothing to squash is still a planning
-            // error, and it must be raised before anything mutates.
-            jj_utils::resolve_squash_root(ctx, &info.lca, src_eff)?;
-            both(merge())
-        }
+        Operation::Merge | Operation::MergeAbandonOld | Operation::Squash => both(merge()),
         Operation::Rebase => (Some(set(src_eff, SRC_ROLE)?), Some(set(tgt_eff, TGT_ROLE)?)),
         Operation::MergeClose => (Some(set(src_eff, SRC_ROLE)?), Some(merge())),
         Operation::SquashClose => {
-            // A squash preserves the root's change id, so the source bookmark
-            // stays on the surviving root rather than on the effective head
-            // that the squash consumed.
-            let root = jj_utils::resolve_squash_root(ctx, &info.lca, src_eff)?;
+            // A squash preserves its destination's change id, so the source
+            // bookmark stays on that commit rather than on the effective head
+            // that the squash usually consumes.
+            let range = squash.context("a squash was planned without its commits")?;
             (
-                Some(set(&root, "the surviving squash root")?),
+                Some(set(
+                    range.destination.as_arg(),
+                    "the surviving squash destination",
+                )?),
                 Some(merge()),
             )
         }
@@ -1477,9 +1551,12 @@ fn resolve_bookmark_identity(
     repo_name: &str,
     ws_name: &str,
 ) -> Result<BookmarkIdentity> {
-    let Some(derived) =
-        crate::hooks::derive_bookmark_from_ws_name(workspace_path_template, repo_name, ws_name)
-    else {
+    let Some(derived) = crate::hooks::derive_bookmark_from_ws_name(
+        ctx,
+        workspace_path_template,
+        repo_name,
+        ws_name,
+    ) else {
         return Ok(BookmarkIdentity::Underivable);
     };
     Ok(match jujutsu::resolve_singular_bookmark(ctx, &derived)? {
@@ -2247,7 +2324,7 @@ mod tests {
                 info: &info,
             },
             "ahead",
-            &ahead.actual_head,
+            &ahead,
             None,
             &recovery,
         );
@@ -2495,16 +2572,22 @@ mod tests {
         .unwrap_err()
     }
 
-    fn restore_prefix(error: &anyhow::Error) -> String {
+    fn assert_revert_hint(error: &anyhow::Error) {
         let text = format!("{error:#}");
-        let prefix = text
-            .split_once("(to return to before this command: jj op restore ")
-            .and_then(|(_, tail)| tail.split_once(')'))
-            .map(|(prefix, _)| prefix)
-            .unwrap_or_else(|| panic!("missing exact restore hint: {text}"));
-        assert_eq!(prefix.len(), 12, "{text}");
-        assert!(prefix.bytes().all(|b| b.is_ascii_hexdigit()), "{text}");
-        prefix.to_string()
+        assert!(
+            text.contains("`jj op revert <operation>`") && text.contains("`forget workspace`"),
+            "{text}"
+        );
+        assert!(!text.contains("jj op restore"), "{text}");
+    }
+
+    fn revert_last_forget(f: &FreshnessFixture, error: &anyhow::Error) {
+        assert_revert_hint(error);
+        let forget = fixture_op_head(&f.env, f.ctx.root());
+        f.env.jj(
+            f.ctx.root(),
+            &["--ignore-working-copy", "op", "revert", &forget],
+        );
     }
 
     fn assert_merge_builder_refused(error: &anyhow::Error, f: &FreshnessFixture) {
@@ -2591,7 +2674,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_close_names_the_operation_after_its_protection_snapshots() {
+    fn reverting_the_forget_preserves_protection_snapshots() {
         let mut f = post_operation_fixture();
         let bystander = f.env.path().join("bystander");
         f.env.jj(
@@ -2621,12 +2704,7 @@ mod tests {
         let error = fail_recovery_close(&f, &fresh);
         assert_merge_builder_refused(&error, &f);
         assert_source_registered(&f, false);
-        let prefix = restore_prefix(&error);
-        assert_eq!(prefix, &protected[..12]);
-        f.env.jj(
-            f.ctx.root(),
-            &["--ignore-working-copy", "op", "restore", &prefix],
-        );
+        revert_last_forget(&f, &error);
         assert_source_registered(&f, true);
         assert_eq!(recorded_target_commit(&f), target_before);
         assert_eq!(
@@ -2649,17 +2727,11 @@ mod tests {
     fn the_hint_preserves_an_edit_snapshotted_after_freshness() {
         let mut f = post_operation_fixture();
         let fresh = prepare_recovery_close(&f);
-        let before_edit = fixture_op_head(&f.env, f.ctx.root());
         refuse_merge_after_forget(&mut f, true);
         let error = fail_recovery_close(&f, &fresh);
         assert_merge_builder_refused(&error, &f);
         assert_source_registered(&f, false);
-        let prefix = restore_prefix(&error);
-        assert_ne!(prefix, &before_edit[..12]);
-        f.env.jj(
-            f.ctx.root(),
-            &["--ignore-working-copy", "op", "restore", &prefix],
-        );
+        revert_last_forget(&f, &error);
         assert_source_registered(&f, true);
         assert_eq!(
             f.env.jj(
@@ -2678,7 +2750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_divergent_head_at_capture_yields_the_fallback_hint() {
+    fn a_divergent_head_at_capture_still_allows_reverting_the_forget() {
         let mut f = post_operation_fixture();
         let earlier = fixture_op_head(&f.env, f.ctx.root());
         f.env
@@ -2700,10 +2772,10 @@ mod tests {
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let record = fired.clone();
         f.ctx.set_phase_hook(move |n| {
-            // Stale probe and snapshot precede capture's ctx.repo_dir() proof.
+            // Stale probe, snapshot, and the source-head check precede capture's ctx.repo_dir() proof.
             // No jj command may load the heads between this injection and capture:
             // it would reconcile them (jj 0.48.0, `cli/src/cli_util.rs:859-883`).
-            if n == 2 {
+            if n == 6 {
                 let output = sibling.lock().unwrap().output().unwrap();
                 assert!(
                     output.status.success(),
@@ -2712,7 +2784,7 @@ mod tests {
                 );
                 record.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            if n == 7 {
+            if n == 10 {
                 repoint_workspace(&target, &other);
             }
         });
@@ -2720,12 +2792,7 @@ mod tests {
         assert_merge_builder_refused(&error, &f);
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(fresh.recovery.observed_head_count(), Some(2));
-        let text = format!("{error:#}");
-        assert!(
-            text.starts_with("merge failed (see jj op log to recover): "),
-            "{text}"
-        );
-        assert!(!text.contains("jj op restore"), "{text}");
+        assert_revert_hint(&error);
     }
 
     #[test]
@@ -2737,15 +2804,15 @@ mod tests {
         let original = fs::read_link(&pointer).unwrap();
         let replacement = f.other.join(".jj/repo");
         f.ctx.set_phase_hook(move |n| {
-            if n == 2 || n == 3 {
+            if n == 6 || n == 7 {
                 fs::remove_file(&pointer).unwrap();
-                symlink(if n == 2 { &replacement } else { &original }, &pointer).unwrap();
+                symlink(if n == 6 { &replacement } else { &original }, &pointer).unwrap();
             }
         });
         let error = fail_recovery_close(&f, &fresh);
         assert_eq!(
             f.ctx.proofs_taken(),
-            3,
+            7,
             "capture must stop at its first proof: {error:#}"
         );
         assert!(workspace_link::is_identity_refusal(&error), "{error:#}");
@@ -2811,9 +2878,34 @@ mod tests {
             }
         }
 
+        fn squash_range(&self) -> jj_utils::SquashRange {
+            jj_utils::resolve_squash_range(
+                &self.fixture.ctx,
+                "source",
+                &self.lca,
+                &self.source_info.effective_head,
+            )
+            .unwrap()
+        }
+
+        fn squash(
+            &self,
+            range: &jj_utils::SquashRange,
+        ) -> anyhow::Result<operations::OperationOutcome> {
+            operations::squash(
+                &self.fixture.ctx,
+                self.src(),
+                self.tgt(),
+                range,
+                None,
+                &self.recovery,
+            )
+        }
+
         fn recovery_hint(&self) -> String {
             format!(
-                " (to return to before this command: jj op restore {})",
+                " (jj op restore {} undoes this command and later changes, \
+                 including saved file edits)",
                 &self.recovery_op.as_str()[..12]
             )
         }
@@ -2904,7 +2996,7 @@ mod tests {
             &f.fixture.ctx,
             f.src(),
             "target",
-            &f.target_info.effective_head,
+            &f.target_info,
             None,
             &f.recovery,
         )
@@ -2933,7 +3025,7 @@ mod tests {
             &f.fixture.ctx,
             f.src(),
             "target",
-            &f.target_info.effective_head,
+            &f.target_info,
             Some("Test <test@example.com>"),
             &f.recovery,
         )
@@ -2956,21 +3048,22 @@ mod tests {
     fn assert_merge_after_change(author: Option<&str>) {
         let mut f = OperationRefusalFixture::new();
         let before = fixture_op_log(&f.fixture.env, f.fixture.ctx.root());
-        // 0 snapshots target; 1 creates the merge; 2 is metaedit when an
-        // author is supplied, otherwise the workspace-head read-back builder.
-        let fired = f.refuse_at(f.fixture.source.clone(), 2);
+        // 0–1 check refs, 2 creates the merge, 3 is metaedit or read-back.
+        let fired = f.refuse_at(f.fixture.source.clone(), 3);
         let error =
             operations::merge(&f.fixture.ctx, f.src(), f.tgt(), author, &f.recovery).unwrap_err();
         f.assert_workspace_refusal(&error, "merge", &f.source, true);
-        f.assert_proof(&fired, 2);
+        f.assert_proof(&fired, 3);
         assert_ne!(fixture_op_log(&f.fixture.env, f.fixture.ctx.root()), before);
     }
 
     #[test]
     fn operation_refusal_fast_forward_close_after_forget_keeps_undo_hint() {
         let mut f = OperationRefusalFixture::new();
-        // 0 stale check, 1 source snapshot, 2 forget, 3 target edit builder.
-        let fired = f.refuse_at(f.fixture.target.clone(), 3);
+        // 0 stale check, 1 source snapshot, 2-4 operation head, 5 source head,
+        // 6 forget, 7-9 operation head, 10 operations since, 11 source head at the
+        // forget, 12–13 check refs, 14 dispatches the guarded edit.
+        let fired = f.refuse_at(f.fixture.target.clone(), 14);
         let error = operations::fast_forward_close(
             &f.fixture.ctx,
             f.src(),
@@ -2980,8 +3073,10 @@ mod tests {
             &f.recovery,
         )
         .unwrap_err();
-        f.assert_workspace_refusal(&error, "fast-forward", &f.target, false);
-        f.assert_proof(&fired, 3);
+        assert!(workspace_link::is_identity_refusal(&error), "{error:#}");
+        assert_different_repository(&format!("{error:#}"), &f.fixture.other);
+        assert_revert_hint(&error);
+        f.assert_proof(&fired, 14);
         let names = f.fixture.env.jj(
             f.fixture.ctx.root(),
             &[
@@ -3082,20 +3177,22 @@ mod tests {
     #[test]
     fn operation_refusal_squash_before_dispatch_omits_undo_hint() {
         let mut f = OperationRefusalFixture::new();
-        // 0 target snapshot; 1 descriptions; 2 squash-root planning; 3 the
-        // squash step's operand resolution.
-        let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 3);
-        let error = operations::squash(&f.fixture.ctx, f.src(), f.tgt(), &f.lca, None, &f.recovery)
-            .unwrap_err();
+        let range = f.squash_range();
+        // 0 target snapshot; 1 descriptions; 2-4 the squash range again
+        // (workspaces, revisions, destination); 5 other workspace names
+        // for the guard; 6 the squash step's builder.
+        let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 6);
+        let error = f.squash(&range).unwrap_err();
         f.assert_repo_refusal(&error, "squash failed");
-        f.assert_proof(&fired, 3);
+        f.assert_proof(&fired, 6);
     }
 
     #[test]
     fn operation_refusal_forget_before_dispatch_omits_undo_hint() {
         let mut f = OperationRefusalFixture::new();
-        // A close's first change: 0 stale check, 1 source snapshot, 2 forget.
-        let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 2);
+        // A close's first change: 0 stale check, 1 source snapshot, 2-4 operation
+        // head, 5 source head, 6 forget.
+        let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 6);
         let error = operations::fast_forward_close(
             &f.fixture.ctx,
             f.src(),
@@ -3106,39 +3203,101 @@ mod tests {
         )
         .unwrap_err();
         f.assert_repo_refusal(&error, "forget failed");
-        f.assert_proof(&fired, 2);
+        f.assert_proof(&fired, 6);
     }
 
     #[test]
-    fn operation_refusal_squash_planning_has_no_undo_hint() {
+    fn operation_refusal_squash_recheck_has_no_undo_hint() {
         let mut f = OperationRefusalFixture::new();
-        // 0 target snapshot, 1 descriptions, 2 squash-root planning refuses.
+        let range = f.squash_range();
+        // 0 target snapshot, 1 descriptions, 2 the squash range's workspace list
+        // refuses.
         let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 2);
-        let error = operations::squash(&f.fixture.ctx, f.src(), f.tgt(), &f.lca, None, &f.recovery)
-            .unwrap_err();
-        f.assert_repo_refusal(&error, "resolve squash root");
+        let error = f.squash(&range).unwrap_err();
+        f.assert_repo_refusal(&error, "resolve squash range");
         f.assert_proof(&fired, 2);
     }
 
     #[test]
     fn operation_refusal_squash_close_after_forget_keeps_undo_hint() {
         let mut f = OperationRefusalFixture::new();
-        // 0 descriptions; 1 stale check; 2 snapshot; 3 forget; 4 squash-root
-        // planning; 5 the squash step's operand resolution refuses after the
-        // committed forget.
-        let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 5);
+        let range = f.squash_range();
+        // 0-2 the squash range again; 3 descriptions; 4 stale check; 5 snapshot;
+        // 6-8 operation head; 9 source head; 10 forget; 11-15 the source head since
+        // 6; 16 the check for workspaces that moved; 17-19 the squash range again;
+        // 20 registered names for the guard, 21 the squash builder refuses.
+        let fired = f.refuse_at(f.fixture.ctx.root().to_path_buf(), 21);
         let error = operations::squash_close(
             &f.fixture.ctx,
             f.src(),
             f.tgt(),
-            &f.lca,
+            &range,
             None,
             &operations::LateAdvisories::default(),
             &f.recovery,
         )
         .unwrap_err();
-        f.assert_repo_refusal(&error, &format!("squash failed{}", f.recovery_hint()));
-        f.assert_proof(&fired, 5);
+        assert!(workspace_link::is_identity_refusal(&error), "{error:#}");
+        assert_revert_hint(&error);
+        f.assert_proof(&fired, 21);
+    }
+
+    /// The source gained a commit after the plan was made: every close that
+    /// integrates it refuses while the source is still registered.
+    #[test]
+    fn a_close_refuses_before_the_forget_when_the_source_moved() {
+        type Close = fn(&OperationRefusalFixture) -> anyhow::Error;
+        let closes: [(&str, Close); 3] = [
+            ("merge", |f| {
+                operations::merge_close(
+                    &f.fixture.ctx,
+                    f.src(),
+                    f.tgt(),
+                    None,
+                    &operations::LateAdvisories::default(),
+                    &f.recovery,
+                )
+                .unwrap_err()
+            }),
+            ("squash", |f| {
+                operations::squash_close(
+                    &f.fixture.ctx,
+                    f.src(),
+                    f.tgt(),
+                    &f.squash_range(),
+                    None,
+                    &operations::LateAdvisories::default(),
+                    &f.recovery,
+                )
+                .unwrap_err()
+            }),
+            ("fast-forward", |f| {
+                operations::fast_forward_close(
+                    &f.fixture.ctx,
+                    f.src(),
+                    &f.target,
+                    &f.target_info,
+                    &operations::LateAdvisories::default(),
+                    &f.recovery,
+                )
+                .unwrap_err()
+            }),
+        ];
+        for (method, close) in closes {
+            let f = OperationRefusalFixture::new();
+            let env = &f.fixture.env;
+            env.jj(&f.fixture.source, &["new", "--message", "late work"]);
+            let before = fixture_op_log(env, f.fixture.ctx.root());
+            let error = format!("{:#}", close(&f));
+            assert!(error.contains("please retry"), "{method}: {error}");
+            assert!(!error.contains("forgotten"), "{method}: {error}");
+            assert_eq!(
+                fixture_op_log(env, f.fixture.ctx.root()),
+                before,
+                "{method}"
+            );
+            assert_source_registered(&f.fixture, true);
+        }
     }
 
     #[test]
@@ -3489,6 +3648,34 @@ mod tests {
         // Both jj calls are read-only. An unchanged B op head could not prove
         // that no jj call read B, so the refusal and its proof index are the
         // oracle here, rather than a non-discriminating op-head assertion.
+    }
+
+    /// The advisory states the cause once, in the issue, and the repair advice
+    /// adds only what follows from it: the likely reason and the two repairs.
+    #[test]
+    fn a_dangling_pointer_advisory_states_the_cause_once() {
+        use crate::workspace_link::{LinkBreak, WorkspaceIssue};
+        let advisory = SkippedWorkspace {
+            name: "obs".to_string(),
+            root: Some(PathBuf::from("/ws/obs")),
+            issue: WorkspaceIssue::Unlinked(LinkBreak::DanglingPointer {
+                stored: b"../../old/.jj/repo".to_vec(),
+            }),
+        }
+        .advisory();
+        assert_eq!(
+            advisory.matches("does not exist").count()
+                + advisory.matches("no longer exists").count(),
+            1,
+            "{advisory}"
+        );
+        for repair in [
+            "renamed or moved",
+            "then run `jj workspace update-stale` there",
+            "`jj workspace forget obs`",
+        ] {
+            assert!(advisory.contains(repair), "missing {repair:?}: {advisory}");
+        }
     }
 
     #[test]

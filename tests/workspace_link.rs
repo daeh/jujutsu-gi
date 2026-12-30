@@ -439,19 +439,14 @@ fn faithful_foreign_workspace(repo: &TestRepo, name: &str) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// The frozen source-revision set an abandon carries from the dialog.
-///
-/// Only the change ids are compared (`src/commands/close.rs`, the `live_set !=
-/// frozen_set` check), so the description is free, which is why this does not
-/// spend a query per revision to recover the real ones.
 fn frozen_revisions(repo: &TestRepo, ws: &str) -> Vec<jujutsu::RevisionInfo> {
-    jj_utils::workspace_unique_change_ids(&repo.ctx(), ws)
-        .expect("the source's live revision set")
-        .into_iter()
-        .map(|change_id| jujutsu::RevisionInfo {
-            change_id,
-            description: "frozen".to_string(),
-        })
-        .collect()
+    let chains = jujutsu::workspace_chains(&repo.ctx()).expect("the workspaces' chains");
+    commands::close::abandonable_revisions(
+        ws,
+        chains
+            .iter()
+            .map(|(name, chain)| (name.as_str(), chain.as_slice())),
+    )
 }
 
 fn close_params<'a>(

@@ -342,6 +342,55 @@ fn a_split_runs_through_the_loops_handoff() {
     assert!(enter < leave && drained < drawn && drawn < read, "{log:?}");
 }
 
+/// A bookmark named like a revision id could capture the split's operand, so
+/// the split is refused while the terminal is still ji's: neither the handoff
+/// nor an editor runs.
+#[test]
+fn split_refuses_an_id_named_bookmark_before_leaving_the_terminal() {
+    let mut s = splittable();
+    let ran = s.env.path().join("editor-ran");
+    s.env.add_config(&format!(
+        "[ui]\ndiff-editor = [\"/bin/sh\", \"-c\", \"touch '{0}'\"]\neditor = [\"/usr/bin/touch\", \"{0}\"]\n",
+        ran.display()
+    ));
+    let root = s.root("default").to_path_buf();
+    s.env.jj(
+        &root,
+        &["bookmark", "create", "--revision", "@", &"k".repeat(32)],
+    );
+    s.tick(Tick::OpHeadsMoved);
+    let before = revision_count(&s);
+    let tui = s.take_tui();
+    let log = Log::default();
+    let mut terminal = LoggedTerminal::new(&log);
+    let steps = vec![
+        LoopStep::Event(Event::Key(key(KeyCode::Char('v')))),
+        LoopStep::Event(Event::Key(key(KeyCode::Enter))),
+        LoopStep::Do(Box::new(|| {})),
+        LoopStep::Event(Event::Key(key(KeyCode::Char('q')))),
+    ];
+    let exit = run_scripted(tui, &mut terminal, steps, &log).unwrap();
+    assert!(matches!(exit.action, Some(Action::Quit)));
+    assert_eq!(revision_count(&s), before, "nothing was split");
+    assert!(!ran.exists(), "no editor ran");
+    let buffer = terminal.inner.backend().buffer();
+    let status: String = buffer
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        status.contains("split: refusing to mutate"),
+        "the refusal is reported: {status}"
+    );
+    let log = log.borrow();
+    assert!(
+        !log.iter()
+            .any(|entry| entry == "leave" || entry == "resume"),
+        "the terminal is never handed over: {log:?}"
+    );
+}
+
 /// A split that fails is reported, and the session goes on from the list.
 #[test]
 fn a_failed_split_is_reported_and_recovers_to_the_list() {
@@ -1022,6 +1071,7 @@ fn an_older_error_is_not_reported_as_the_exit_failure() {
     let dir = env.path().join("scratch");
     std::fs::create_dir(&dir).unwrap();
     let prompt = RemovePrompt {
+        name: "scratch".into(),
         dir: workspace_link::RetainedDir::capture(&dir).unwrap(),
         closes_current: true,
     };
@@ -1357,4 +1407,473 @@ fn a_name_registered_in_the_window_is_destination_input() {
 
 fn ctrl_u() -> crossterm::event::KeyEvent {
     crossterm::event::KeyEvent::new(KeyCode::Char('u'), crossterm::event::KeyModifiers::CONTROL)
+}
+
+/// Run Create up to the worker's first blocked acquisition.
+fn wait_for_repo_lock(s: &mut Scenario) -> commands::repo_lock::RepoLock {
+    let other = commands::repo_lock::RepoLock::acquire(&s.app().ctx, true).unwrap();
+    let (tx, waiting) = mpsc::channel();
+    s.app().ctx.repo_wait.set(tx).unwrap();
+    s.press(KeyCode::Char('n'))
+        .type_text("feat")
+        .press(KeyCode::Enter);
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("worker reached the held lock");
+    other
+}
+
+#[test]
+fn a_source_or_approval_changed_during_the_repo_lock_wait_prevents_snapshots() {
+    for move_source in [true, false] {
+        let mut s = Scenario::with(&["obs"])
+            .ahead("obs")
+            .selecting("obs")
+            .with_hooks(&[("probe", "true")])
+            .with_approvals()
+            .start();
+        let (done, finished) = mpsc::channel();
+        machine::scripted::notify_when_done(done);
+        let other = wait_for_repo_lock(&mut s);
+        let mark = s.recorder.calls().len();
+        if move_source {
+            s.env.jj(s.root("obs"), &["new"]);
+        } else {
+            store_exactly(&s, &[]);
+        }
+        drop(other);
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the job sends its output");
+        let calls = &s.recorder.calls()[mark..];
+        s.wait_worker();
+        let text = s.app().status.plain_text();
+        if move_source {
+            assert!(text.contains("moved its working-copy change"), "{text}");
+        } else {
+            // The first approval check now runs after acquiring the lock.
+            assert!(matches!(s.mode(), Mode::ApproveHooks(_)), "{text}");
+            assert!(s.shows("true"), "{:#?}", s.screen());
+        }
+        assert!(!s.registered().contains(&"feat".to_string()));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.windows(2).any(|w| w == ["util", "snapshot"])),
+            "move_source={move_source}: {calls:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_change_during_a_create_hook_needs_undo_confirmation() {
+    let mut s = Scenario::with(&[])
+        .with_hooks(&[(
+            "change",
+            "jj --ignore-working-copy bookmark create --revision @ -- during",
+        )])
+        .with_approvals()
+        .start();
+    create(&mut s, "feat");
+    assert!(s.registered().contains(&"feat".to_string()));
+    let root = s.root("default");
+    assert!(
+        s.env
+            .jj(
+                root,
+                &[
+                    "--ignore-working-copy",
+                    "bookmark",
+                    "list",
+                    "--template",
+                    "name"
+                ]
+            )
+            .contains("during")
+    );
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(
+        matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: false }),
+        "the hook moved the head"
+    );
+    assert!(s.registered().contains(&"feat".to_string()));
+}
+
+/// While the worker waits for another ji process to release the lock,
+/// the TUI keeps drawing the creation overlay and discards input.
+#[test]
+fn a_creation_waits_on_the_worker_for_another_process() {
+    let mut s = synced_before_creation();
+    let other = wait_for_repo_lock(&mut s);
+
+    s.tick(Tick::Frame).press(KeyCode::Char('q'));
+    assert_eq!(running(s.tui()), Some("Creating workspace"));
+    assert!(s.shows("Creating workspace"));
+    assert_eq!(
+        s.recorder.calls_with(&["workspace", "add"]),
+        Vec::<Vec<String>>::new()
+    );
+    assert!(!s.registered().contains(&"feat".to_string()));
+
+    let root = s.root("default");
+    let sibling = s.env.path().join("sibling");
+    s.env.jj(
+        root,
+        &[
+            "workspace",
+            "add",
+            "--revision",
+            "@-",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    s.env.jj(
+        &sibling,
+        &["bookmark", "create", "--revision", "@", "--", "other"],
+    );
+    let head = jujutsu::require_single_op_head(&s.app().ctx).unwrap();
+    drop(other);
+    s.wait_worker();
+    assert!(s.registered().contains(&"feat".to_string()));
+    assert_eq!(s.app().action_history.peek_undo().unwrap().0, &head);
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(!s.registered().contains(&"feat".to_string()));
+    assert!(s.registered().contains(&"sibling".to_string()));
+    assert_eq!(
+        s.env.jj(
+            &sibling,
+            &[
+                "--ignore-working-copy",
+                "bookmark",
+                "list",
+                "--template",
+                "name"
+            ]
+        ),
+        "other"
+    );
+    let loaded = crate::action_history::ActionHistory::load(&s.app().ctx).unwrap();
+    assert_eq!(loaded.undo_gap().unwrap().1, &head);
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: false }));
+    assert!(s.shows("Undo may revert other changes,"));
+    assert!(s.shows("including saved file edits."));
+    assert!(s.registered().contains(&"sibling".to_string()));
+    s.press(KeyCode::Enter).wait_worker();
+    assert!(!s.registered().contains(&"sibling".to_string()));
+}
+
+#[test]
+fn confirmations_wait_for_the_lock_before_probing_or_snapshotting() {
+    for key in ['n', 's', 'x', 't'] {
+        let mut s = Scenario::with(&["obs"])
+            .ahead("obs")
+            .selecting("obs")
+            .start();
+        s.press(KeyCode::Char(key));
+        if key == 'n' {
+            s.type_text("feat");
+            // Move the head so the creation confirmation has to probe for staleness.
+            s.env
+                .jj(s.root("default"), &["bookmark", "create", "elsewhere"]);
+        }
+        let other = commands::repo_lock::RepoLock::acquire(&s.app().ctx, true).unwrap();
+        let (tx, waiting) = mpsc::channel();
+        s.app().ctx.repo_wait.set(tx).unwrap();
+        let mark = s.recorder.calls().len();
+        s.press(KeyCode::Enter);
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("confirmation reached the held lock");
+        let calls = s.recorder.calls();
+        drop(other);
+        s.wait_worker();
+        assert_eq!(
+            &calls[mark..],
+            Vec::<Vec<String>>::new(),
+            "{key} ran jj before taking the lock"
+        );
+        assert!(
+            s.app().action_history.can_undo(),
+            "{key}: {}",
+            s.app().status.plain_text()
+        );
+    }
+}
+
+fn check_saved_file_between_actions(s: &mut Scenario, path: &Path) {
+    assert_eq!(
+        s.app().action_history.applied_records().len(),
+        2,
+        "{}",
+        s.app().status.plain_text()
+    );
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert_eq!(
+        s.app().action_history.applied_records().len(),
+        1,
+        "{}",
+        s.app().status.plain_text()
+    );
+    assert_eq!(std::fs::read_to_string(path).as_deref().ok(), Some("saved"));
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: false }));
+    s.press(KeyCode::Esc);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "saved");
+}
+
+#[test]
+fn undo_create_keeps_a_save_before_the_action() {
+    let mut s = synced_before_creation();
+    let path = s.root("default").join("saved.txt");
+    std::fs::write(&path, "saved").unwrap();
+    create(&mut s, "feat");
+    check_saved_file_between_actions(&mut s, &path);
+    assert!(!s.registered().contains(&"feat".to_string()));
+}
+
+#[test]
+fn undo_close_keeps_a_save_before_the_action() {
+    let mut s = Scenario::with(&["obs"]).start();
+    create(&mut s, "feat");
+    s.select("obs")
+        .press(KeyCode::Char('x'))
+        .press(KeyCode::Char('d'))
+        .press(KeyCode::Char('k'));
+    // Detach does not use default. Its edit is picked up only by protection.
+    let path = s.root("default").join("saved.txt");
+    std::fs::write(&path, "saved").unwrap();
+    s.press(KeyCode::Enter).wait_worker();
+    assert!(!s.registered().contains(&"obs".to_string()));
+    check_saved_file_between_actions(&mut s, &path);
+    assert!(s.registered().contains(&"obs".to_string()));
+}
+
+#[test]
+fn undo_split_keeps_a_save_before_the_action() {
+    let s = splittable();
+    split_editors(&s, 0);
+    let root = s.root("default");
+    let mut app = app_over_env(root, vec![], s.app().ctx.env().clone());
+    let change_id = s.env.jj(
+        root,
+        &[
+            "log",
+            "--no-graph",
+            "--revision",
+            "@",
+            "--template",
+            "change_id",
+        ],
+    );
+    let path = root.join("saved.txt");
+    std::fs::write(&path, "saved").unwrap();
+    run_effect(&mut app, PendingHandoff::Split { change_id });
+    assert!(app.action_history.can_undo(), "{}", app.status.plain_text());
+    let tui = await_job(press(Tui::new(app), KeyCode::Char('Z')));
+    assert!(tui.app().action_history.can_redo());
+    assert_eq!(
+        std::fs::read_to_string(&path).as_deref().ok(),
+        Some("saved")
+    );
+}
+
+#[test]
+fn undo_and_redo_allow_two_clean_workspaces_on_one_commit() {
+    let mut s = Scenario::with(&["one", "two"]).start();
+    s.env.jj(s.root("two"), &["edit", "one@"]);
+    create(&mut s, "feat");
+    assert!(
+        s.app().action_history.can_undo(),
+        "{}",
+        s.app().status.plain_text()
+    );
+    for (key, present) in [('Z', false), ('Y', true)] {
+        s.press(KeyCode::Char(key)).wait_worker();
+        assert!(
+            matches!(s.mode(), Mode::List),
+            "{key}: {}",
+            s.app().status.plain_text()
+        );
+        assert_eq!(
+            s.registered().contains(&"feat".to_string()),
+            present,
+            "{key}: {}",
+            s.app().status.plain_text()
+        );
+    }
+}
+
+fn synced_before_creation() -> Scenario {
+    let mut s = Scenario::with(&["obs"]).selecting("obs").start();
+    s.press(KeyCode::Char('s'))
+        .press(KeyCode::Enter)
+        .wait_worker();
+    assert!(s.app().action_history.can_undo());
+    s.select("default");
+    s
+}
+
+#[test]
+fn undo_checks_at_most_200_operations_at_the_current_head() {
+    let mut s = Scenario::with(&[]).start();
+    create(&mut s, "one");
+    s.env
+        .jj(s.root("default"), &["describe", "--message", "external"]);
+    let head = jujutsu::require_single_op_head(&s.app().ctx).unwrap();
+
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: false }));
+    let scans = s
+        .recorder
+        .calls_with(&[&format!("--at-operation={head}"), "op", "log"]);
+    assert_eq!(scans.len(), 1, "{scans:#?}");
+    assert!(scans[0].windows(2).any(|args| args == ["--limit", "200"]));
+}
+
+#[test]
+fn consecutive_undos_need_no_question_for_a_git_export_between_actions() {
+    let mut s = Scenario::with(&[]).start();
+    create(&mut s, "one");
+    // This fixture is not colocated. Export the first action's bookmark
+    // without doing any other work between the two creations.
+    s.env.jj(s.root("default"), &["git", "export"]);
+    let export = &jujutsu::op_log(&s.app().ctx, 1).unwrap()[0];
+    assert_eq!(export.description, "export git refs");
+    assert!(!export.is_snapshot);
+    s.select("default");
+    create(&mut s, "two");
+    assert_eq!(s.app().action_history.applied_records().len(), 2);
+    assert_eq!(s.app().action_history.peek_undo().unwrap().0, &export.id);
+    for count in [1, 0] {
+        s.press(KeyCode::Char('Z')).wait_worker();
+        assert!(
+            !matches!(s.mode(), Mode::UndoRedoConfirm { .. }),
+            "undo should leave {count} actions without asking"
+        );
+        assert_eq!(s.app().action_history.applied_records().len(), count);
+    }
+}
+
+#[test]
+fn consecutive_undos_ask_only_when_a_snapshot_separates_the_actions() {
+    for snapshot in [false, true] {
+        let mut s = synced_before_creation();
+        let before = s.app().action_history.last_op_head.clone().unwrap();
+        if snapshot {
+            let root = s.root("default");
+            std::fs::write(root.join("snapshot.txt"), "edit").unwrap();
+            s.env.jj(root, &["util", "snapshot"]);
+        }
+        s.press(KeyCode::Char('n'))
+            .type_text("feat")
+            .press(KeyCode::Enter)
+            .wait_worker();
+        assert_eq!(s.app().action_history.applied_records().len(), 2);
+        assert_eq!(
+            &before != s.app().action_history.peek_undo().unwrap().0,
+            snapshot
+        );
+        s.press(KeyCode::Char('Z')).wait_worker();
+        assert_eq!(s.app().action_history.applied_records().len(), 1);
+
+        // A fresh session must still see the gap in the original history.
+        let root = s.root("default");
+        let mut app = app_over_env(root, vec![], s.app().ctx.env().clone());
+        app.action_history = action_history::ActionHistory::load(&app.ctx).unwrap();
+        let mut tui = await_job(press(Tui::new(app), KeyCode::Char('Z')));
+        let path = root.join("snapshot.txt");
+        if snapshot {
+            assert!(matches!(
+                tui.mode(),
+                Mode::UndoRedoConfirm { is_redo: false }
+            ));
+            tui = press(tui, KeyCode::Esc);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "edit");
+            tui = await_job(press(tui, KeyCode::Char('Z')));
+            tui = await_job(press(tui, KeyCode::Enter));
+        }
+        assert!(!path.exists());
+        assert!(tui.app().action_history.applied_records().is_empty());
+    }
+}
+
+fn check_history_file_edit(is_redo: bool) {
+    let mut s = Scenario::with(&[]).start();
+    let path = s.root("default").join("edit.txt");
+    std::fs::write(&path, "original").unwrap();
+    s.env.jj(s.root("default"), &["util", "snapshot"]);
+    create(&mut s, "one");
+    let (key, verb) = if is_redo {
+        s.press(KeyCode::Char('Z')).wait_worker();
+        assert!(s.app().action_history.can_redo());
+        ('Y', "Redo")
+    } else {
+        ('Z', "Undo")
+    };
+    std::fs::write(&path, "saved edit").unwrap();
+    s.press(KeyCode::Char(key)).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: redo } if *redo == is_redo));
+    assert!(s.shows(&format!("{verb} may revert other changes,")));
+    assert!(s.shows("including saved file edits."));
+    s.press(KeyCode::Esc);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved edit");
+    // The edit is a snapshot by the second request.
+    s.press(KeyCode::Char(key)).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { .. }));
+    s.press(KeyCode::Enter).wait_worker();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    assert_eq!(s.app().action_history.can_undo(), is_redo);
+}
+
+#[test]
+fn undo_asks_before_taking_back_pending_file_edits() {
+    check_history_file_edit(false);
+}
+
+#[test]
+fn redo_asks_before_taking_back_pending_file_edits() {
+    check_history_file_edit(true);
+}
+
+#[test]
+fn a_snapshot_is_routine_for_protection_but_not_for_history() {
+    let mut s = Scenario::with(&[]).start();
+    create(&mut s, "one");
+    let before = s.app().action_history.last_op_head.clone().unwrap();
+    std::fs::write(s.root("default").join("edit.txt"), "edit").unwrap();
+    s.env.jj(s.root("default"), &["util", "snapshot"]);
+    let ctx = &s.app().ctx;
+    let after = jujutsu::require_single_op_head(ctx).unwrap();
+    assert_ne!(before, after);
+    assert!(jujutsu::only_routine_ops_since(ctx, &before, 200).unwrap());
+    assert!(!jujutsu::only_git_exports_between(ctx, &before, &after, 200).unwrap());
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: false }));
+}
+
+#[test]
+fn undo_captures_another_workspaces_edits_even_with_a_missing_or_stale_workspace() {
+    let mut s = Scenario::with(&["obs", "gone", "stale"]).start();
+    super::races::make_stale(&s.env, s.root("stale"), s.root("default"), "stale");
+    std::fs::rename(s.root("gone"), s.env.path().join("moved")).unwrap();
+    create(&mut s, "one");
+    assert!(
+        s.app().action_history.can_undo(),
+        "{}",
+        s.app().status.plain_text()
+    );
+    let path = s.root("obs").join("edit.txt");
+    std::fs::write(&path, "other edit").unwrap();
+    s.press(KeyCode::Char('Z')).wait_worker();
+    assert!(matches!(s.mode(), Mode::UndoRedoConfirm { is_redo: false }));
+    s.press(KeyCode::Esc);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "other edit");
+    assert_eq!(
+        s.env.jj(
+            s.root("obs"),
+            &["--ignore-working-copy", "file", "show", "edit.txt"]
+        ),
+        "other edit"
+    );
 }

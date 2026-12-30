@@ -246,43 +246,19 @@ fn in_process_production_calls_are_inside_the_boundary() {
     repo.env.assert_isolated_store_unallocated();
 }
 
-/// Hook shells must not see the parent's `ENV`/`BASH_ENV`.
-///
-/// `sh` sources whatever `ENV` names before running the command, so an ambient
-/// value would execute arbitrary code inside a test. `apply_hook_env` has to
-/// clear them, not just add `JI_*`.
+/// The fixture's hook shell must start without `ENV` or `BASH_ENV`.
 #[test]
 fn hook_subprocesses_do_not_inherit_env_or_bash_env() {
-    let repo = TestRepo::new();
-    repo.commit_file("base.txt", "base", "base revision");
-
-    // A hook that reports what it can see.
-    let witness = repo.tmp().join("hook-saw.txt");
-    let cfg = format!(
-        "[pre-start]\nwitness = \"printf '%s|%s' \\\"$ENV\\\" \\\"$BASH_ENV\\\" > {}\"\n",
-        witness.display()
-    );
-    let config_dir = repo.root().join(".config");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(config_dir.join("ji.toml"), cfg).unwrap();
-
-    let out = repo
-        .ji()
-        .args(["new", "hooked", "--revision", "@"])
-        .env("JI_APPROVALS_PATH", repo.tmp().join("approvals.toml"))
-        .output()
-        .expect("run ji");
-    // The hook may be refused by the approval gate; either way it must not have
-    // seen an inherited ENV/BASH_ENV if it ran at all.
-    if witness.exists() {
-        let saw = std::fs::read_to_string(&witness).unwrap();
-        assert_eq!(
-            saw, "|",
-            "the hook shell saw ENV/BASH_ENV from the parent environment: {saw:?}"
-        );
-    }
-    let _ = out;
-    repo.env.assert_isolated_store_unallocated();
+    let repo = common::HookRepo::new();
+    repo.with_hook(r#"printf '%s|%s' "${ENV+set}" "${BASH_ENV+set}" > {{ home }}/hook-saw.txt"#);
+    let approve = repo.ji(&["config", "approvals", "add", "--configured", "--yes"]);
+    assert!(approve.status.success(), "{approve:?}");
+    let out = repo.ji(&["new", "hooked", "--revision", "@"]);
+    assert!(out.status.success(), "{out:?}");
+    let witness = repo.base.env.home().join("hook-saw.txt");
+    let saw = std::fs::read_to_string(witness).expect("the approved hook must run");
+    assert_eq!(saw, "|", "the hook shell saw ENV or BASH_ENV");
+    repo.base.env.assert_isolated_store_unallocated();
 }
 
 // ---------------------------------------------------------------------------

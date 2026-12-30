@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::mutation_rev::{self, MutationRev};
 use crate::workspace_link::RepoContext;
 use crate::{jj_json, jujutsu};
 
@@ -13,24 +14,22 @@ struct ChangeIdRecord {
 
 const TMPL_CHANGE_ID: &str = r#"json({"change_id" => change_id}) ++ "\n""#;
 
-fn no_dangling_forks(output: &str) -> bool {
-    jj_json::json_lines::<ChangeIdRecord>(output, "effective linearity")
-        .map(|records| records.is_empty())
-        .unwrap_or(false)
+fn no_dangling_forks(output: &str) -> Result<bool> {
+    Ok(jj_json::json_lines::<ChangeIdRecord>(output, "effective linearity")?.is_empty())
 }
 
-/// Check whether a revision range is "effectively linear": the path from
-/// `lca` to `src_eff` is closed (no non-empty forks escape the chain).
+/// Check whether `chain`, a set of revisions with one head, is "effectively
+/// linear": closed, with no non-empty forks escaping it.
 ///
 /// Diamonds (fork + rejoin) are permitted. Dangling branches (non-empty
 /// children of chain members that are not themselves in the chain) are not.
 ///
-/// Returns `true` when the range is squashable into a single commit.
-pub fn is_effectively_linear(ctx: &RepoContext, lca: &str, src_eff: &str) -> Result<bool> {
-    // Non-empty children of chain members (excluding src_eff's children)
+/// Returns `true` when the chain is squashable into a single commit.
+pub fn is_effectively_linear(ctx: &RepoContext, chain: &[MutationRev]) -> Result<bool> {
+    // Non-empty children of chain members (excluding the head's children)
     // that are not in the chain. Any such revision is a dangling fork.
-    let revset =
-        format!("(children(({lca}..{src_eff}) ~ {src_eff}) ~ ({lca}..{src_eff})) ~ empty()");
+    let chain = mutation_rev::union(chain);
+    let revset = format!("(children(({chain}) ~ heads({chain})) ~ ({chain})) ~ empty()");
     let output = jujutsu::run_jj_read(
         ctx,
         &[
@@ -43,7 +42,7 @@ pub fn is_effectively_linear(ctx: &RepoContext, lca: &str, src_eff: &str) -> Res
         ],
     )
     .context("check effective linearity")?;
-    Ok(no_dangling_forks(&output))
+    no_dangling_forks(&output)
 }
 
 #[cfg(test)]
@@ -51,19 +50,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linearity_json_records_fail_soft_and_match_the_template() {
+    fn linearity_json_records_fail_closed_and_match_the_template() {
         assert_eq!(
             TMPL_CHANGE_ID,
             r#"json({"change_id" => change_id}) ++ "\n""#
         );
-        assert!(no_dangling_forks(""));
+        assert!(no_dangling_forks("").unwrap());
+        let fork = serde_json::json!({"change_id": "k".repeat(32)}).to_string();
+        assert!(!no_dangling_forks(&fork).unwrap());
         for raw in [
-            serde_json::json!({"change_id": "k".repeat(32)}).to_string(),
             serde_json::json!({"change_id": "invalid"}).to_string(),
             serde_json::json!({"change_id": "k".repeat(32), "extra": true}).to_string(),
             "garbage".into(),
         ] {
-            assert!(!no_dangling_forks(&raw));
+            assert!(no_dangling_forks(&raw).is_err());
         }
     }
 
@@ -117,7 +117,8 @@ mod tests {
             jujutsu::JjEnv::exact(env.env_map().clone(), env.tmp_dir().to_path_buf()),
         )
         .unwrap();
-        assert!(is_effectively_linear(&ctx, &base, &head).unwrap());
+        let chain = mutation_rev::resolve_changes(&ctx, &format!("{base}..{head}")).unwrap();
+        assert!(is_effectively_linear(&ctx, &chain).unwrap());
         env.jj(&root, &["new", &middle]);
         std::fs::write(root.join("fork"), "content").unwrap();
         env.jj(
@@ -128,6 +129,6 @@ mod tests {
                 "forged\n{\"change_id\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}\x1e\x1f",
             ],
         );
-        assert!(!is_effectively_linear(&ctx, &base, &head).unwrap());
+        assert!(!is_effectively_linear(&ctx, &chain).unwrap());
     }
 }

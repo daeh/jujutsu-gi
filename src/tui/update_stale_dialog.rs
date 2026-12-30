@@ -1,12 +1,15 @@
 use super::dialog_common::{Footer, FooterKey};
 use crate::jj_utils::JiDir;
 use crate::jujutsu::{self, SkippedDirectory, StaleDiff};
+use crate::state_dir::StateDir;
 use crate::workspace_link::{AssessedWorkspace, RepoContext};
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::path::Path;
 
 pub(crate) use crate::jujutsu::StaleDiffKind as DiffKind;
 
@@ -292,17 +295,19 @@ fn write_one_diff_inline(
             return Ok(SaveDiffOutcome::Skipped(format!("{rel_path}: {reason}")));
         }
     };
-    let diffs_dir = crate::jj_utils::ensure_ji_dir(JiDir::Workspace(ctx, ws))?.join("diffs");
-    let out_path = diffs_dir.join(rel_path);
-    if let Some(parent) = out_path.parent() {
-        ctx.ensure_workspace(ws)?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    let rel = Path::new(rel_path);
+    let name = rel
+        .file_name()
+        .with_context(|| format!("not a file path: {rel_path:?}"))?;
+    let target = JiDir::Workspace(ctx, ws);
+    let mut dir = StateDir::open(&target)?.subdir(OsStr::new("diffs"))?;
+    for component in rel.parent().into_iter().flat_map(Path::components) {
+        dir = dir.subdir(component.as_os_str())?;
     }
-    ctx.ensure_workspace(ws)?;
-    std::fs::write(&out_path, &content)
-        .with_context(|| format!("failed to write {}", out_path.display()))?;
-    Ok(SaveDiffOutcome::Saved(out_path.display().to_string()))
+    dir.replace(name, content.as_bytes())?;
+    Ok(SaveDiffOutcome::Saved(
+        dir.path().join(name).display().to_string(),
+    ))
 }
 
 fn unified_diff(path: &str, old: &[u8], new: &[u8]) -> String {
@@ -1164,6 +1169,41 @@ mod tests {
         // does not, which is the half a user cannot recover from the disk.
         let jj_only = read("gone.txt");
         assert!(jj_only.contains("-removed later"), "{jj_only}");
+    }
+
+    /// `--path` can put a workspace at `.ji/diffs`, where a file of the same
+    /// name may hold the only copy of someone's edit.
+    #[test]
+    fn saving_a_diff_does_not_overwrite_a_workspace_at_ji_diffs() {
+        let (env, ctx, ws) = stale_repo();
+        std::fs::create_dir(ws.root().join(".ji")).unwrap();
+        let nested = ws.root().join(".ji/diffs");
+        env.jj(
+            ws.root(),
+            &[
+                "workspace",
+                "add",
+                "--name",
+                "nested",
+                nested.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(nested.join("notes.txt"), "unsaved work\n").unwrap();
+        std::fs::write(ws.root().join("notes.txt"), "stale copy\n").unwrap();
+
+        let diff = jujutsu::stale_workspace_diff(&ctx, &ws).unwrap();
+        assert!(diff.disk_only.contains(&"notes.txt".into()), "{diff:?}");
+        let result = save_diff_inline(&ctx, &ws, &diff.commit_id, DiffKind::DiskOnly, "notes.txt");
+
+        assert_eq!(
+            std::fs::read_to_string(nested.join("notes.txt")).unwrap(),
+            "unsaved work\n"
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains(".ji/diffs") && error.contains(".jj"),
+            "{error}"
+        );
     }
 
     /// Nothing to save writes nothing, and does not create the directory.

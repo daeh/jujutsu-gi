@@ -85,7 +85,7 @@ jobs:
         run: task test
 
       - name: Supply-chain audit (cargo-deny)
-        run: cargo deny check
+        run: cargo deny --workspace --locked check
 
       - name: Unused-dependency check (cargo-machete)
         run: cargo machete
